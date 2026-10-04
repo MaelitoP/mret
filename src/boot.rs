@@ -7,6 +7,8 @@ const MSTATUS_MPP_S: usize = 0b01 << 11;
 const PMPADDR_ALL: usize = (1 << 54) - 1;
 const PMPCFG_TOR_RWX: usize = 1 << 3 | 0b111;
 
+const MEDELEG_ALL: usize = 0xffff;
+
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.boot")]
@@ -30,6 +32,8 @@ unsafe extern "C" fn _start() -> ! {
         "la t0, {kmain}",
         "csrw mepc, t0",
         "csrw satp, zero",
+        "li t0, {medeleg_all}",
+        "csrw medeleg, t0",
         // S-mode cannot touch any memory until a PMP entry grants access.
         "li t0, {pmpaddr_all}",
         "csrw pmpaddr0, t0",
@@ -44,6 +48,7 @@ unsafe extern "C" fn _start() -> ! {
         mpp_s = const MSTATUS_MPP_S,
         pmpaddr_all = const PMPADDR_ALL,
         pmpcfg_tor_rwx = const PMPCFG_TOR_RWX,
+        medeleg_all = const MEDELEG_ALL,
         kmain = sym crate::kmain,
     )
 }

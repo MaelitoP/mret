@@ -22,9 +22,24 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    4. Sets `mstatus.MPP = S` so that `mret` lands in supervisor mode.
    5. Sets `mepc = kmain` so that `mret` jumps there.
    6. Sets `satp = 0`, so paging is off and S-mode uses physical addresses.
-   7. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
-   8. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART, prints, then halts in a `wfi` loop.
+   7. Sets `medeleg` so that every exception raised in S/U-mode goes to the S-mode handler (`stvec`) instead of M-mode.
+   8. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
+   9. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, runs the trap demo, then halts in a `wfi` loop.
+
+## Traps
+
+A trap is the CPU leaving the current instruction stream: an exception (caused by the current instruction) or an interrupt (from outside). Exceptions are delegated to S-mode, so the hardware:
+
+1. writes the cause to `scause` (bit 63 set for interrupts), the faulting PC to `sepc`, and extra detail to `stval` (bad address, or the illegal instruction's encoding);
+2. clears `sstatus.SIE`, so no interrupt nests inside the handler;
+3. jumps to `stvec`.
+
+`trap::init` points `stvec` at `trap_entry` (direct mode: one handler for every cause). `trap_entry` (`global_asm!` in `src/trap.rs`) pushes the 16 caller-saved registers on the current stack, calls the Rust `trap_handler`, restores them and runs `sret`, which returns to `sepc`. Callee-saved registers need no saving: the Rust handler preserves them.
+
+`trap_handler` handles breakpoints by advancing `sepc` past the `ebreak` (2 or 4 bytes, from the instruction's low bits). Every other cause panics with its name, `scause`, `sepc` and `stval`.
+
+`kmain` currently demonstrates both paths: an `ebreak` that returns, then a read of `mstatus`, which is illegal in S-mode and panics.
 
 ## Memory map
 
@@ -46,6 +61,7 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
 |------|------|
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
 | `src/main.rs` | `kmain`, panic handler, `halt` |
+| `src/trap.rs` | Trap entry/exit (`trap_entry`), `trap_handler`, cause names |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!` |
 | `linker.ld` | Memory layout and the `_bss_*` / `_stack_top` symbols |
 | `build.rs` | Passes `linker.ld` to the linker |
@@ -60,14 +76,15 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
 
 - Only hart 0 runs Rust code. There is one stack and no locking, so starting other harts needs a stack per hart and a lock around the UART.
 - The UART driver dereferences physical address `0x1000_0000`. Once paging is enabled, that address must be mapped (identity or otherwise).
-- No trap handler exists yet. Any exception in S-mode traps to M-mode at `mtvec = 0`, which faults again in a loop. Use GDB to see where it started.
+- Traps only come from kernel code, so `trap_entry` uses the current kernel stack. Traps from U-mode will need `sscratch` and a separate kernel stack.
+- A fault before `trap::init` runs (`stvec = 0`), or in M-mode (`mtvec = 0`), still loops silently at address 0. Use GDB to see where it started.
 
 ## Roadmap (Marz course chapters)
 
 - [x] Ch. 1: Taking control of RISC-V (boot, M-mode → S-mode)
 - [ ] Ch. 2: UART input
 - [ ] Ch. 3: Page allocator, Sv39 MMU
-- [ ] Ch. 4: Traps and exceptions (`stvec`, delegation via `medeleg`/`mideleg`)
+- [x] Ch. 4: Traps and exceptions, S-mode version (`stvec`, `medeleg`)
 - [ ] Ch. 5: External interrupts (PLIC), timer (CLINT)
 - [ ] Ch. 6–8: Processes, system calls
 - [ ] Ch. 9–11: VirtIO block driver, filesystem, user processes
