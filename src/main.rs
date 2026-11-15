@@ -2,6 +2,7 @@
 #![no_main]
 
 mod boot;
+mod timer;
 mod trap;
 mod uart;
 
@@ -14,18 +15,16 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     trap::init();
     println!("mret: kernel running in S-mode on hart {hart_id}");
     println!("device tree at {dtb:#x}");
-
-    unsafe { asm!("ebreak") };
-    println!("back from the breakpoint");
-
-    let mstatus: usize;
-    unsafe { asm!("csrr {}, mstatus", out(reg) mstatus) };
-    println!("unreachable: mstatus = {mstatus:#x}");
+    timer::init();
+    trap::enable_interrupts();
     halt()
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    trap::disable_interrupts();
+    // wfi wakes on any interrupt enabled in sie even with SIE clear, and the timer stays pending forever.
+    unsafe { asm!("csrw sie, zero") };
     println!("{info}");
     halt()
 }

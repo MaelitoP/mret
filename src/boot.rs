@@ -8,6 +8,9 @@ const PMPADDR_ALL: usize = (1 << 54) - 1;
 const PMPCFG_TOR_RWX: usize = 1 << 3 | 0b111;
 
 const MEDELEG_ALL: usize = 0xffff;
+const MIDELEG_STI: usize = 1 << 5;
+const MCOUNTEREN_TM: usize = 1 << 1;
+const MENVCFG_STCE: usize = 1 << 63;
 
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -34,6 +37,13 @@ unsafe extern "C" fn _start() -> ! {
         "csrw satp, zero",
         "li t0, {medeleg_all}",
         "csrw medeleg, t0",
+        "li t0, {mideleg_sti}",
+        "csrw mideleg, t0",
+        // S-mode needs both TM and STCE to access stimecmp, or it raises an illegal instruction.
+        "li t0, {mcounteren_tm}",
+        "csrs mcounteren, t0",
+        "li t0, {menvcfg_stce}",
+        "csrs menvcfg, t0",
         // S-mode cannot touch any memory until a PMP entry grants access.
         "li t0, {pmpaddr_all}",
         "csrw pmpaddr0, t0",
@@ -49,6 +59,9 @@ unsafe extern "C" fn _start() -> ! {
         pmpaddr_all = const PMPADDR_ALL,
         pmpcfg_tor_rwx = const PMPCFG_TOR_RWX,
         medeleg_all = const MEDELEG_ALL,
+        mideleg_sti = const MIDELEG_STI,
+        mcounteren_tm = const MCOUNTEREN_TM,
+        menvcfg_stce = const MENVCFG_STCE,
         kmain = sym crate::kmain,
     )
 }

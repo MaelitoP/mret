@@ -14,6 +14,11 @@ The kernel prints:
 
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000
+    tick
+    tick
+    ...
+
+with one "tick" per second, from the supervisor timer interrupt.
 
 Quit QEMU with Ctrl-A, then X.
 

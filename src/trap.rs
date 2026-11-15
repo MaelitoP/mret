@@ -1,10 +1,13 @@
 use core::arch::{asm, global_asm};
 use core::ptr;
 
+use crate::timer;
 use crate::uart::println;
 
 const SCAUSE_INTERRUPT: usize = 1 << 63;
+const SUPERVISOR_TIMER_INTERRUPT: usize = SCAUSE_INTERRUPT | 5;
 const BREAKPOINT: usize = 3;
+const SSTATUS_SIE: usize = 1 << 1;
 
 // stvec ignores the low two bits of the handler address (they select the mode), so the entry must be 4-byte aligned.
 global_asm!(
@@ -55,6 +58,14 @@ pub fn init() {
     unsafe { asm!("la {0}, trap_entry", "csrw stvec, {0}", out(reg) _) };
 }
 
+pub fn enable_interrupts() {
+    unsafe { asm!("csrs sstatus, {}", in(reg) SSTATUS_SIE) };
+}
+
+pub fn disable_interrupts() {
+    unsafe { asm!("csrc sstatus, {}", in(reg) SSTATUS_SIE) };
+}
+
 macro_rules! csr_read {
     ($csr:literal) => {{
         let value: usize;
@@ -68,17 +79,21 @@ extern "C" fn trap_handler() {
     let sepc = csr_read!("sepc");
     let stval = csr_read!("stval");
 
-    if scause == BREAKPOINT {
-        println!("breakpoint at {sepc:#x}");
-        let next = sepc + instruction_len(sepc);
-        unsafe { asm!("csrw sepc, {}", in(reg) next) };
-        return;
+    match scause {
+        SUPERVISOR_TIMER_INTERRUPT => {
+            println!("tick");
+            timer::arm();
+        }
+        BREAKPOINT => {
+            println!("breakpoint at {sepc:#x}");
+            let next = sepc + instruction_len(sepc);
+            unsafe { asm!("csrw sepc, {}", in(reg) next) };
+        }
+        _ => panic!(
+            "unhandled trap: {} (scause {scause:#x}) at sepc {sepc:#x}, stval {stval:#x}",
+            describe(scause)
+        ),
     }
-
-    panic!(
-        "unhandled trap: {} (scause {scause:#x}) at sepc {sepc:#x}, stval {stval:#x}",
-        describe(scause)
-    );
 }
 
 fn instruction_len(addr: usize) -> usize {
