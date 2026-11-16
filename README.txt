@@ -18,7 +18,7 @@ The kernel prints:
     tick
     ...
 
-with one "tick" per second, from the supervisor timer interrupt.
+with one "tick" per second, from the supervisor timer interrupt. Characters typed in the console are echoed back between ticks.
 
 Quit QEMU with Ctrl-A, then X.
 

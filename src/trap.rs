@@ -1,11 +1,13 @@
 use core::arch::{asm, global_asm};
 use core::ptr;
 
+use crate::plic;
 use crate::timer;
-use crate::uart::println;
+use crate::uart::{self, println};
 
 const SCAUSE_INTERRUPT: usize = 1 << 63;
 const SUPERVISOR_TIMER_INTERRUPT: usize = SCAUSE_INTERRUPT | 5;
+const SUPERVISOR_EXTERNAL_INTERRUPT: usize = SCAUSE_INTERRUPT | 9;
 const BREAKPOINT: usize = 3;
 const SSTATUS_SIE: usize = 1 << 1;
 
@@ -84,6 +86,7 @@ extern "C" fn trap_handler() {
             println!("tick");
             timer::arm();
         }
+        SUPERVISOR_EXTERNAL_INTERRUPT => external_interrupt(),
         BREAKPOINT => {
             println!("breakpoint at {sepc:#x}");
             let next = sepc + instruction_len(sepc);
@@ -94,6 +97,15 @@ extern "C" fn trap_handler() {
             describe(scause)
         ),
     }
+}
+
+fn external_interrupt() {
+    let Some(irq) = plic::claim() else { return };
+    match irq.get() {
+        plic::UART_IRQ => uart::handle_interrupt(),
+        other => panic!("unexpected PLIC source {other}"),
+    }
+    plic::complete(irq);
 }
 
 fn instruction_len(addr: usize) -> usize {

@@ -2,6 +2,7 @@
 #![no_main]
 
 mod boot;
+mod plic;
 mod timer;
 mod trap;
 mod uart;
@@ -16,6 +17,7 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     println!("mret: kernel running in S-mode on hart {hart_id}");
     println!("device tree at {dtb:#x}");
     timer::init();
+    plic::init();
     trap::enable_interrupts();
     halt()
 }
