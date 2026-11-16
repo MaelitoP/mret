@@ -1,7 +1,7 @@
 use core::ops::Range;
 use core::ptr::{self, NonNull};
 
-const PAGE_SIZE: usize = 4096;
+pub const PAGE_SIZE: usize = 4096;
 const FDT_MAGIC: u32 = 0xd00d_feed;
 
 unsafe extern "C" {

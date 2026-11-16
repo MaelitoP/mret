@@ -14,8 +14,9 @@ The kernel prints:
 
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000
-    allocated pages at 0x80016000 and 0x80017000
-    freed 0x80016000, next allocation reuses 0x80016000
+    allocated pages at 0x80017000 and 0x80018000
+    freed 0x80017000, next allocation reuses 0x80017000
+    paging on (Sv39, identity-mapped)
     tick
     tick
     ...

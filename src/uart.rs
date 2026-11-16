@@ -1,7 +1,9 @@
 use core::fmt::{self, Write};
+use core::ops::Range;
 use core::ptr;
 
 const BASE: usize = 0x1000_0000;
+pub const MMIO: Range<usize> = BASE..BASE + 0x100;
 const RBR: usize = 0;
 const THR: usize = 0;
 const IER: usize = 1;
@@ -20,7 +22,7 @@ fn reg(offset: usize) -> *mut u8 {
 }
 
 fn read(offset: usize) -> u8 {
-    // SAFETY: BASE is the NS16550A MMIO block of QEMU's virt machine, and paging is off.
+    // SAFETY: BASE is the NS16550A MMIO block of QEMU's virt machine, identity-mapped once paging is on.
     unsafe { reg(offset).read_volatile() }
 }
 

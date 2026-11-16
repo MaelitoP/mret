@@ -9,16 +9,19 @@ MEMORY
 SECTIONS
 {
     .text : {
+        _text_start = .;
         KEEP(*(.text.boot))
         *(.text .text.*)
     } > RAM
 
-    .rodata : ALIGN(16) {
+    .rodata : ALIGN(4K) {
+        _rodata_start = .;
         *(.srodata .srodata.*)
         *(.rodata .rodata.*)
     } > RAM
 
-    .data : ALIGN(16) {
+    .data : ALIGN(4K) {
+        _data_start = .;
         *(.sdata .sdata.*)
         *(.data .data.*)
     } > RAM

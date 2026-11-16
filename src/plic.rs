@@ -1,8 +1,10 @@
 use core::arch::asm;
 use core::num::NonZeroU32;
+use core::ops::Range;
 use core::ptr;
 
 const BASE: usize = 0x0c00_0000;
+pub const MMIO: Range<usize> = BASE..BASE + 0x60_0000;
 // QEMU virt gives hart 0 two PLIC contexts: 0 is M-mode, 1 is S-mode.
 const CONTEXT: usize = 1;
 const PRIORITY_BASE: usize = 0;
@@ -18,7 +20,7 @@ fn reg(offset: usize) -> *mut u32 {
 }
 
 fn read(offset: usize) -> u32 {
-    // SAFETY: BASE is the PLIC MMIO block of QEMU's virt machine, and paging is off.
+    // SAFETY: BASE is the PLIC MMIO block of QEMU's virt machine, identity-mapped once paging is on.
     unsafe { reg(offset).read_volatile() }
 }
 

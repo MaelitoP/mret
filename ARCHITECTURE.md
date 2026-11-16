@@ -21,13 +21,13 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    3. Zeroes `.bss` from `_bss_start` to `_bss_end`.
    4. Sets `mstatus.MPP = S` so that `mret` lands in supervisor mode.
    5. Sets `mepc = kmain` so that `mret` jumps there.
-   6. Sets `satp = 0`, so paging is off and S-mode uses physical addresses.
+   6. Sets `satp = 0`, so paging is off and S-mode uses physical addresses until `kmain` turns paging on.
    7. Sets `medeleg` so that every exception raised in S/U-mode goes to the S-mode handler (`stvec`) instead of M-mode.
    8. Sets `mideleg.STI` and `mideleg.SEI` so that the supervisor timer and external interrupts also go to `stvec`.
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, builds the page allocator and demonstrates it, arms the timer, sets up the PLIC, enables interrupts (`sstatus.SIE`), then waits in a `wfi` loop. From then on the kernel only runs in the trap handler.
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, builds the page allocator and demonstrates it, builds the kernel address space and turns paging on, arms the timer, sets up the PLIC, enables interrupts (`sstatus.SIE`), then waits in a `wfi` loop. From then on the kernel only runs in the trap handler.
 
 ## Traps
 
@@ -75,13 +75,13 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 | `0x0c00_0000` | PLIC (MMIO) |
 | `0x1000_0000` | NS16550A UART (MMIO) |
 | `0x8000_0000` | Start of RAM; `_start` lives here |
-| | `.text`, `.rodata`, `.data`, `.bss`, in that order |
+| | `.text`, `.rodata`, `.data`, `.bss`, in that order; `.rodata` and `.data` start on a page boundary |
 | | `.stack`: 64 KiB, grows down from `_stack_top` |
 | `_free_ram_start` | Free RAM, in 4 KiB pages, managed by `page::Allocator` |
 | `0x87e0_0000` | Device tree blob, placed by QEMU (passed in `a1`), inside free RAM but never allocated |
 | `0x8800_0000` | End of RAM, `_ram_end` (QEMU default 128 MiB) |
 
-`linker.ld` lays out the kernel image and defines `_free_ram_start` (the first page boundary after the stack) and `_ram_end`.
+`linker.ld` lays out the kernel image and defines `_text_start`, `_rodata_start` and `_data_start` (the bounds of the three permission zones), `_free_ram_start` (the first page boundary after the stack) and `_ram_end`.
 
 ## Physical memory
 
@@ -93,6 +93,28 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 
 `kmain` owns the allocator and lends it by `&mut`. There is no global, so the trap handler cannot reach it and an interrupt can never land in the middle of a list update.
 
+## Virtual memory
+
+The kernel runs with Sv39 paging on: a virtual address is 39 bits, translated by three levels of 512-entry tables (9 bits of index per level, then a 12-bit page offset). Each table is one 4 KiB page. An entry holds a physical page number in bits 53:10 and flags in the low bits. An entry with `V` set and `R`/`W`/`X` all clear points to the next level's table; with any of them set it is a leaf. mret only creates leaves at the last level, so every mapping is a 4 KiB page.
+
+`paging::AddressSpace` (`src/paging.rs`) owns a root table. `map` walks the three levels for one page, allocating the missing intermediate tables from `page::Allocator`, and writes the leaf. It returns `OutOfMemory` when the allocator is empty, and panics on an unaligned address, an address outside the lower half of Sv39, or a page that is already mapped. Leaves are written with the `A` and `D` bits set: a hart without Svadu raises a page fault on a leaf whose `A` bit (or `D` bit, on a store) is clear, instead of setting it.
+
+`AddressSpace::kernel` builds the kernel's address space, an identity mapping (virtual address = physical address):
+
+| Range | Permissions |
+|-------|-------------|
+| `_text_start.._rodata_start` (`.text`) | read, execute |
+| `_rodata_start.._data_start` (`.rodata`, `.eh_frame`) | read |
+| `_data_start.._ram_end` (`.data`, `.bss`, stack, free RAM, device tree) | read, write |
+| `uart::MMIO` (one page) | read, write |
+| `plic::MMIO` (6 MiB) | read, write |
+
+Mapping 128 MiB in 4 KiB pages takes 64 last-level tables, about 70 pages of tables in total.
+
+`AddressSpace::activate` writes `satp` (mode 8 for Sv39, plus the root table's physical page number) between two `sfence.vma` (the first orders the page table writes before the switch, the second flushes the TLB), then reads `satp` back and panics if the hart ignored the write. Because the mapping is the identity, the instruction after the `csrw`, the stack, `stvec` and every pointer the kernel already holds stay valid. `kmain` activates it before enabling interrupts.
+
+Any access outside these ranges, or against their permissions, raises a page fault (`scause` 12, 13 or 15), which `trap_handler` turns into a panic. A write to `.rodata` panics with `store page fault`.
+
 ## Source layout
 
 | File | Role |
@@ -101,10 +123,11 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 | `src/main.rs` | `kmain`, panic handler (interrupts off, print, halt), `halt` |
 | `src/trap.rs` | Trap entry/exit (`trap_entry`), `trap_handler`, cause names, `enable_interrupts` / `disable_interrupts` |
 | `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free` |
+| `src/paging.rs` | `AddressSpace`: Sv39 page tables, the kernel's identity mapping (`kernel`), `activate` (writes `satp`) |
 | `src/timer.rs` | Supervisor timer: `init`, `arm` (programs `stimecmp`) |
 | `src/plic.rs` | PLIC driver for hart 0's S-mode context: `init`, `claim`, `complete` |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!`, `handle_interrupt` (echoes received bytes) |
-| `linker.ld` | Memory layout and the `_bss_*` / `_stack_top` / `_free_ram_start` / `_ram_end` symbols |
+| `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_stack_top` / `_free_ram_start` / `_ram_end` symbols |
 | `build.rs` | Passes `linker.ld` to the linker |
 | `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, `llvm-tools` |
@@ -116,7 +139,10 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 ## Invariants to keep in mind
 
 - Only hart 0 runs Rust code. There is one stack and no locking, so starting other harts needs a stack per hart and a lock around the UART.
-- The UART and PLIC drivers dereference physical addresses `0x1000_0000` and `0x0c00_0000`. Once paging is enabled, those addresses must be mapped (identity or otherwise).
+- Everything the kernel touches must be in the identity mapping built by `AddressSpace::kernel`. A new MMIO device needs its block mapped there, or its first access is a page fault.
+- The permission zones rely on `linker.ld` starting `.rodata` and `.data` on a page boundary. A section placed between them inherits the zone it lands in.
+- Page tables are never freed and mappings never removed. Removing or changing a mapping on a live address space will need an `sfence.vma`.
+- The stack has no guard page. `.data` and `.bss` are empty today, so the stack sits directly above the read-only zone: an overflow raises a store page fault, `trap_entry` pushes onto the same stack and faults again, and the hart loops silently. Once those sections have content, an overflow corrupts them first.
 - Traps only come from kernel code, so `trap_entry` uses the current kernel stack. Traps from U-mode will need `sscratch` and a separate kernel stack.
 - Interrupts can land between any two instructions once `sstatus.SIE` is set. `trap_entry` saves only integer registers. That is safe because `mstatus.FS` is Off after reset: a floating-point instruction would trap as illegal instead of corrupting state.
 - The UART has no lock, so `kmain` must not print after `trap::enable_interrupts`: a `tick` or an echoed key could land in the middle of its line. `tick` and the echo both run in the trap handler with `sstatus.SIE` clear, so they never interleave with each other. The panic handler calls `trap::disable_interrupts` before printing for the same reason, which also stops the ticks after a panic. It also clears `sie`: `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and the unarmed timer stays pending, so `halt` would otherwise spin at full speed.
@@ -124,13 +150,51 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 - The RAM size is the `LENGTH` of `RAM` in `linker.ld`, not read from the device tree. Running QEMU with a different `-m` needs that value changed.
 - A fault before `trap::init` runs (`stvec = 0`), or in M-mode (`mtvec = 0`), still loops silently at address 0. Use GDB to see where it started.
 
-## Roadmap (Marz course chapters)
+## Roadmap
 
-- [x] Ch. 1: Taking control of RISC-V (boot, M-mode → S-mode)
-- [x] Ch. 2: UART input (interrupt-driven echo; no input buffer yet)
-- [x] Ch. 3, first half: physical page allocator
-- [ ] Ch. 3, second half: Sv39 page tables, paging on
-- [x] Ch. 4: Traps and exceptions, S-mode version (`stvec`, `medeleg`)
-- [x] Ch. 5: External interrupts (PLIC, UART source only), timer (via Sstc instead of the CLINT)
-- [ ] Ch. 6–8: Processes, system calls
-- [ ] Ch. 9–11: VirtIO block driver, filesystem, user processes
+One line is one commit. "Marz" is the chapter of Stephen Marz's course the step comes from.
+
+Done:
+
+- [x] Boot, M-mode → S-mode (Marz 1)
+- [x] UART input: interrupt-driven echo, no input buffer yet (Marz 2)
+- [x] Physical page allocator (Marz 3, first half)
+- [x] Sv39 page tables, paging on: identity mapping, 4 KiB pages only (Marz 3, second half)
+- [x] Traps and exceptions, S-mode version: `stvec`, `medeleg` (Marz 4)
+- [x] External interrupts (PLIC, UART source only), timer via Sstc instead of the CLINT (Marz 5)
+
+A. Kernel foundations:
+
+- [ ] First U-mode code: user mappings (PTE `U` bit), trap frame, `sret` to U-mode, `ecall` back (Marz 6–7, first step)
+- [ ] Dedicated trap stack and a guard page under the kernel stack
+- [ ] Interrupt-disabling lock, so the trap handler can reach the page allocator
+- [ ] Kernel heap: `GlobalAlloc` on top of `page::Allocator`, which brings in the `alloc` crate (`Box`, `Vec`)
+- [ ] Device tree parsing: RAM size, timer frequency, MMIO addresses
+
+B. Processes (Marz 6–8):
+
+- [ ] `Process` with its own address space; the kernel is mapped in each one without the `U` bit
+- [ ] Context switch and a round-robin scheduler on the timer tick
+- [ ] System call table: `write`, `exit`, `yield`, with checked copies from user memory
+- [ ] ELF loader for a user program embedded in the kernel image
+
+C. Storage (Marz 9–11):
+
+- [ ] VirtIO block driver (MMIO transport, virtqueue, PLIC interrupt)
+- [ ] Read-only filesystem
+- [ ] `exec` from disk
+
+D. Beyond the course:
+
+- [ ] UART input buffer, `read` system call, a small shell
+- [ ] Handled page faults: lazy allocation, then copy-on-write `fork`
+- [ ] SMP: start harts 1–3, a stack per hart, a real spinlock
+- [ ] Higher-half kernel
+
+T. Tests and CI (interleaved with the chapters above, the first two right after the first U-mode step):
+
+- [ ] Boot test: the kernel powers QEMU off through the test device at `0x10_0000` with an exit code, and a script compares the console output with the expected one
+- [ ] CI on every push: `cargo fmt --check`, `cargo clippy` with warnings denied, debug and release builds, the boot test for both
+- [ ] Host unit tests (`cargo test`) for the logic that needs no hardware: Sv39 index and entry encoding, device tree parsing
+- [ ] In-kernel benchmarks under QEMU's deterministic instruction counting, checked in CI: cost per operation against a committed baseline, and cost at N against 2N to catch a change of algorithmic complexity
+- [ ] Size budgets in CI: kernel image size and boot instruction count must stay under a committed limit

@@ -3,6 +3,7 @@
 
 mod boot;
 mod page;
+mod paging;
 mod plic;
 mod timer;
 mod trap;
@@ -21,6 +22,11 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // the device tree address.
     let mut pages = unsafe { page::Allocator::new(dtb) };
     demonstrate_pages(&mut pages);
+    let space = paging::AddressSpace::kernel(&mut pages).expect("free RAM holds the page tables");
+    // SAFETY: `space` identity-maps the kernel image, all of RAM and the UART and PLIC blocks,
+    // which is everything the kernel touches.
+    unsafe { space.activate() };
+    println!("paging on (Sv39, identity-mapped)");
     timer::init();
     plic::init();
     trap::enable_interrupts();
