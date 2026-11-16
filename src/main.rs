@@ -8,6 +8,7 @@ mod plic;
 mod timer;
 mod trap;
 mod uart;
+mod user;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -22,15 +23,18 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // the device tree address.
     let mut pages = unsafe { page::Allocator::new(dtb) };
     demonstrate_pages(&mut pages);
-    let space = paging::AddressSpace::kernel(&mut pages).expect("free RAM holds the page tables");
+    let mut space =
+        paging::AddressSpace::kernel(&mut pages).expect("free RAM holds the page tables");
+    user::load(&mut space, &mut pages).expect("free RAM holds the user program");
     // SAFETY: `space` identity-maps the kernel image, all of RAM and the UART and PLIC blocks,
     // which is everything the kernel touches.
     unsafe { space.activate() };
     println!("paging on (Sv39, identity-mapped)");
     timer::init();
     plic::init();
-    trap::enable_interrupts();
-    halt()
+    // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, and `user::load` mapped the entry
+    // point and the stack in the active address space.
+    unsafe { trap::enter_user(user::ENTRY, user::STACK_TOP) }
 }
 
 fn demonstrate_pages(pages: &mut page::Allocator) {

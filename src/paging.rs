@@ -18,6 +18,7 @@ const PTE_VALID: usize = 1 << 0;
 const PTE_READ: usize = 1 << 1;
 const PTE_WRITE: usize = 1 << 2;
 const PTE_EXECUTE: usize = 1 << 3;
+const PTE_USER: usize = 1 << 4;
 const PTE_ACCESSED: usize = 1 << 6;
 const PTE_DIRTY: usize = 1 << 7;
 
@@ -29,7 +30,7 @@ unsafe extern "C" {
 }
 
 #[derive(Clone, Copy)]
-enum Permissions {
+pub enum Permissions {
     Read,
     ReadWrite,
     ReadExecute,
@@ -45,6 +46,21 @@ impl Permissions {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Privilege {
+    Supervisor,
+    User,
+}
+
+impl Privilege {
+    fn bits(self) -> usize {
+        match self {
+            Self::Supervisor => 0,
+            Self::User => PTE_USER,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct OutOfMemory;
 
@@ -54,10 +70,11 @@ struct Entry(usize);
 
 impl Entry {
     // Without Svadu the hart faults on a leaf whose A bit (or D bit, for a store) is clear.
-    fn leaf(paddr: usize, permissions: Permissions) -> Self {
+    fn leaf(paddr: usize, permissions: Permissions, privilege: Privilege) -> Self {
         Self(
             paddr >> PAGE_SHIFT << PTE_PPN_SHIFT
                 | permissions.bits()
+                | privilege.bits()
                 | PTE_ACCESSED
                 | PTE_DIRTY
                 | PTE_VALID,
@@ -111,9 +128,28 @@ impl AddressSpace {
         permissions: Permissions,
     ) -> Result<(), OutOfMemory> {
         for addr in range.step_by(PAGE_SIZE) {
-            self.map(pages, addr, addr, permissions)?;
+            self.map(pages, addr, addr, permissions, Privilege::Supervisor)?;
         }
         Ok(())
+    }
+
+    /// Maps a new zeroed page at `vaddr` for U-mode and returns it. S-mode faults on `vaddr`; the
+    /// kernel reaches the page through the returned pointer.
+    ///
+    /// # Panics
+    ///
+    /// If `vaddr` is not a page boundary, if it is outside the lower half of the Sv39 address
+    /// space, or if it is already mapped.
+    pub fn map_user(
+        &mut self,
+        pages: &mut page::Allocator,
+        vaddr: usize,
+        permissions: Permissions,
+    ) -> Result<NonNull<u8>, OutOfMemory> {
+        let page = pages.alloc().ok_or(OutOfMemory)?;
+        let paddr = page.expose_provenance().get();
+        self.map(pages, vaddr, paddr, permissions, Privilege::User)?;
+        Ok(page)
     }
 
     /// # Panics
@@ -126,6 +162,7 @@ impl AddressSpace {
         vaddr: usize,
         paddr: usize,
         permissions: Permissions,
+        privilege: Privilege,
     ) -> Result<(), OutOfMemory> {
         assert!(
             vaddr.is_multiple_of(PAGE_SIZE)
@@ -156,7 +193,7 @@ impl AddressSpace {
             "page {vaddr:#x} is already mapped"
         );
         // SAFETY: same entry as the read above.
-        unsafe { entry.write(Entry::leaf(paddr, permissions)) };
+        unsafe { entry.write(Entry::leaf(paddr, permissions, privilege)) };
         Ok(())
     }
 
