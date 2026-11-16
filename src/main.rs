@@ -2,6 +2,7 @@
 #![no_main]
 
 mod boot;
+mod page;
 mod plic;
 mod timer;
 mod trap;
@@ -16,10 +17,33 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     trap::init();
     println!("mret: kernel running in S-mode on hart {hart_id}");
     println!("device tree at {dtb:#x}");
+    // SAFETY: called once, paging is off, nothing else uses free RAM, and QEMU's reset code passes
+    // the device tree address.
+    let mut pages = unsafe { page::Allocator::new(dtb) };
+    demonstrate_pages(&mut pages);
     timer::init();
     plic::init();
     trap::enable_interrupts();
     halt()
+}
+
+fn demonstrate_pages(pages: &mut page::Allocator) {
+    let first = pages.alloc().expect("free RAM is not empty");
+    let second = pages.alloc().expect("free RAM is not empty");
+    println!("allocated pages at {first:p} and {second:p}");
+    // SAFETY: `first` comes from `alloc` and is not used again.
+    unsafe { pages.free(first) };
+    let reused = pages.alloc().expect("free RAM is not empty");
+    assert_eq!(reused, first, "freed page was not reused");
+    // SAFETY: `reused` comes from `alloc`, and `free` left the list link in its first word.
+    let first_word = unsafe { reused.cast::<usize>().read() };
+    assert_eq!(first_word, 0, "reused page was not zeroed");
+    println!("freed {first:p}, next allocation reuses {reused:p}");
+    // SAFETY: both pages come from `alloc` and are not used again.
+    unsafe {
+        pages.free(second);
+        pages.free(reused);
+    }
 }
 
 #[panic_handler]

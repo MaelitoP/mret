@@ -27,7 +27,7 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, arms the timer, sets up the PLIC, enables interrupts (`sstatus.SIE`), then waits in a `wfi` loop. From then on the kernel only runs in the trap handler.
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, builds the page allocator and demonstrates it, arms the timer, sets up the PLIC, enables interrupts (`sstatus.SIE`), then waits in a `wfi` loop. From then on the kernel only runs in the trap handler.
 
 ## Traps
 
@@ -77,10 +77,21 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 | `0x8000_0000` | Start of RAM; `_start` lives here |
 | | `.text`, `.rodata`, `.data`, `.bss`, in that order |
 | | `.stack`: 64 KiB, grows down from `_stack_top` |
-| `0x87e0_0000` | Device tree blob, placed by QEMU (passed in `a1`) |
-| `0x8800_0000` | End of RAM (QEMU default 128 MiB) |
+| `_free_ram_start` | Free RAM, in 4 KiB pages, managed by `page::Allocator` |
+| `0x87e0_0000` | Device tree blob, placed by QEMU (passed in `a1`), inside free RAM but never allocated |
+| `0x8800_0000` | End of RAM, `_ram_end` (QEMU default 128 MiB) |
 
-`linker.ld` lays out the kernel image. Everything after `_stack_top` is free RAM, with nothing managing it yet.
+`linker.ld` lays out the kernel image and defines `_free_ram_start` (the first page boundary after the stack) and `_ram_end`.
+
+## Physical memory
+
+`page::Allocator` (`src/page.rs`) hands out the RAM between `_free_ram_start` and `_ram_end` one 4 KiB page at a time. It is a free list threaded through the free pages themselves: the first word of each free page holds the address of the next one, and the allocator only stores the head. It needs no memory of its own, and `alloc` and `free` are O(1). It cannot allocate several contiguous pages, which nothing needs yet.
+
+- `Allocator::new(dtb)` pushes every page of the range onto the list, from the top down so that pages come out in ascending order. It skips the pages that hold the device tree: the blob's header gives its size (`totalsize`, big-endian, after the `0xd00dfeed` magic), and a wrong magic panics.
+- `alloc` pops the head and zeroes the page. It returns `None` when RAM is exhausted.
+- `free` pushes the page back, so the next `alloc` returns the page freed last. It panics on an address that is not a page boundary inside free RAM, but does not detect a page freed twice.
+
+`kmain` owns the allocator and lends it by `&mut`. There is no global, so the trap handler cannot reach it and an interrupt can never land in the middle of a list update.
 
 ## Source layout
 
@@ -89,10 +100,11 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
 | `src/main.rs` | `kmain`, panic handler (interrupts off, print, halt), `halt` |
 | `src/trap.rs` | Trap entry/exit (`trap_entry`), `trap_handler`, cause names, `enable_interrupts` / `disable_interrupts` |
+| `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free` |
 | `src/timer.rs` | Supervisor timer: `init`, `arm` (programs `stimecmp`) |
 | `src/plic.rs` | PLIC driver for hart 0's S-mode context: `init`, `claim`, `complete` |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!`, `handle_interrupt` (echoes received bytes) |
-| `linker.ld` | Memory layout and the `_bss_*` / `_stack_top` symbols |
+| `linker.ld` | Memory layout and the `_bss_*` / `_stack_top` / `_free_ram_start` / `_ram_end` symbols |
 | `build.rs` | Passes `linker.ld` to the linker |
 | `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, `llvm-tools` |
@@ -108,13 +120,16 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 - Traps only come from kernel code, so `trap_entry` uses the current kernel stack. Traps from U-mode will need `sscratch` and a separate kernel stack.
 - Interrupts can land between any two instructions once `sstatus.SIE` is set. `trap_entry` saves only integer registers. That is safe because `mstatus.FS` is Off after reset: a floating-point instruction would trap as illegal instead of corrupting state.
 - The UART has no lock, so `kmain` must not print after `trap::enable_interrupts`: a `tick` or an echoed key could land in the middle of its line. `tick` and the echo both run in the trap handler with `sstatus.SIE` clear, so they never interleave with each other. The panic handler calls `trap::disable_interrupts` before printing for the same reason, which also stops the ticks after a panic. It also clears `sie`: `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and the unarmed timer stays pending, so `halt` would otherwise spin at full speed.
+- The page allocator has no lock and is only reachable through `kmain`'s `&mut`. Allocating from the trap handler (system calls, page faults) will need a global behind a lock that also disables interrupts.
+- The RAM size is the `LENGTH` of `RAM` in `linker.ld`, not read from the device tree. Running QEMU with a different `-m` needs that value changed.
 - A fault before `trap::init` runs (`stvec = 0`), or in M-mode (`mtvec = 0`), still loops silently at address 0. Use GDB to see where it started.
 
 ## Roadmap (Marz course chapters)
 
 - [x] Ch. 1: Taking control of RISC-V (boot, M-mode → S-mode)
 - [x] Ch. 2: UART input (interrupt-driven echo; no input buffer yet)
-- [ ] Ch. 3: Page allocator, Sv39 MMU
+- [x] Ch. 3, first half: physical page allocator
+- [ ] Ch. 3, second half: Sv39 page tables, paging on
 - [x] Ch. 4: Traps and exceptions, S-mode version (`stvec`, `medeleg`)
 - [x] Ch. 5: External interrupts (PLIC, UART source only), timer (via Sstc instead of the CLINT)
 - [ ] Ch. 6–8: Processes, system calls

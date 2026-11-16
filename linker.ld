@@ -35,4 +35,7 @@ SECTIONS
         . += 64K;
         _stack_top = .;
     } > RAM
+
+    _free_ram_start = ALIGN(4K);
+    _ram_end = ORIGIN(RAM) + LENGTH(RAM);
 }
