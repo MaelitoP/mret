@@ -154,11 +154,24 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_stack_top` / `_free_ram_start` / `_ram_end` symbols |
 | `build.rs` | Passes `linker.ld` to the linker |
 | `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
-| `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, `llvm-tools` |
+| `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, the components (`clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustfmt`) |
+| `.github/workflows/ci.yml` | CI: format, lint and build checks on every push and pull request |
 
 ## Build pipeline
 
 `cargo build` compiles for `riscv64gc-unknown-none-elf` (`no_std`, `no_main`, panic aborts) and links with Rust's built-in `rust-lld` using `linker.ld`. No GNU cross toolchain is involved. `cargo run` hands the ELF to `qemu-system-riscv64 -kernel`, which loads it at its link addresses.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push and pull request, in one job on `ubuntu-latest`:
+
+1. `rustup toolchain install` installs the toolchain pinned in `rust-toolchain.toml`. `clippy` and `rustfmt` are listed there because the runner's rustup uses the minimal profile, which leaves them out.
+2. `cargo fmt --check`
+3. `cargo clippy -- -D warnings`, which denies rustc warnings as well as clippy's
+4. `cargo build`
+5. `cargo build --release`
+
+CI does not boot the kernel yet: QEMU joins the workflow in the "Boot test in CI" step of the roadmap.
 
 ## Invariants to keep in mind
 
@@ -190,6 +203,7 @@ Done:
 - [x] Traps and exceptions, S-mode version: `stvec`, `medeleg` (Marz 4)
 - [x] External interrupts (PLIC, UART source only), timer via Sstc instead of the CLINT (Marz 5)
 - [x] First U-mode code: user mappings (PTE `U` bit), trap frame, `sret` to U-mode, `ecall` back (Marz 6–7, first step)
+- [x] CI on every push: `cargo fmt --check`, `cargo clippy` with warnings denied, debug and release builds
 
 A. Kernel foundations:
 
@@ -221,7 +235,7 @@ D. Beyond the course:
 T. Tests and CI (interleaved with the chapters above, the first two right after the first U-mode step):
 
 - [ ] Boot test: the kernel powers QEMU off through the test device at `0x10_0000` with an exit code, and a script compares the console output with the expected one
-- [ ] CI on every push: `cargo fmt --check`, `cargo clippy` with warnings denied, debug and release builds, the boot test for both
+- [ ] Boot test in CI, for the debug and release builds
 - [ ] Host unit tests (`cargo test`) for the logic that needs no hardware: Sv39 index and entry encoding, device tree parsing
 - [ ] In-kernel benchmarks under QEMU's deterministic instruction counting, checked in CI: cost per operation against a committed baseline, and cost at N against 2N to catch a change of algorithmic complexity
 - [ ] Size budgets in CI: kernel image size and boot instruction count must stay under a committed limit

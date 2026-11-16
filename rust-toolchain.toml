@@ -1,4 +1,4 @@
 [toolchain]
 channel = "1.96"
 targets = ["riscv64gc-unknown-none-elf"]
-components = ["llvm-tools", "rust-analyzer", "rust-src"]
+components = ["clippy", "llvm-tools", "rust-analyzer", "rust-src", "rustfmt"]
