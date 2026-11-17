@@ -1,6 +1,7 @@
 use core::arch::{asm, global_asm, naked_asm};
 use core::ptr;
 
+use crate::page;
 use crate::plic;
 use crate::test_device::{self, ExitCode};
 use crate::timer;
@@ -143,6 +144,12 @@ extern "C" fn trap_handler(frame: &TrapFrame) {
         }
         USER_ENVIRONMENT_CALL => {
             println!("ecall from U-mode: syscall {}", frame.a7());
+            let mut pages = page::ALLOCATOR.lock();
+            let page = pages.alloc().expect("free RAM is not empty");
+            // SAFETY: `page` comes from `alloc` and is not used again.
+            unsafe { pages.free(page) };
+            drop(pages);
+            println!("trap handler allocated and freed page {page:p}");
             // ecall has no compressed encoding.
             unsafe { asm!("csrw sepc, {}", in(reg) sepc + 4) };
         }

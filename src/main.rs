@@ -2,6 +2,7 @@
 #![no_main]
 
 mod boot;
+mod lock;
 mod page;
 mod paging;
 mod plic;
@@ -20,9 +21,11 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     trap::init();
     println!("mret: kernel running in S-mode on hart {hart_id}");
     println!("device tree at {dtb:#x}");
+    let mut pages = page::ALLOCATOR.lock();
     // SAFETY: called once, paging is off, nothing else uses free RAM, and QEMU's reset code passes
-    // the device tree address.
-    let mut pages = unsafe { page::Allocator::new(dtb) };
+    // the device tree address. The address space activated below identity-maps free RAM, so it
+    // stays reachable for as long as `ALLOCATOR` is used.
+    *pages = unsafe { page::Allocator::new(dtb) };
     demonstrate_pages(&mut pages);
     let mut space =
         paging::AddressSpace::kernel(&mut pages).expect("free RAM holds the page tables");
@@ -31,6 +34,8 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // kernel stack, and the UART, PLIC and test device blocks, which is everything the kernel
     // touches.
     unsafe { space.activate() };
+    // `enter_user` never returns: a guard still alive there would keep the lock held forever.
+    drop(pages);
     println!("paging on (Sv39, identity-mapped)");
     timer::init();
     plic::init();

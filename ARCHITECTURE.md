@@ -27,7 +27,7 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, builds the page allocator and demonstrates it, builds the kernel address space, maps the user program into it (`user::load`) and turns paging on, arms the timer, sets up the PLIC, then drops to U-mode with `trap::enter_user`. From then on the kernel only runs in the trap handler.
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, fills the page allocator and demonstrates it, builds the kernel address space, maps the user program into it (`user::load`) and turns paging on, arms the timer, sets up the PLIC, then drops to U-mode with `trap::enter_user`. From then on the kernel only runs in the trap handler.
 
 ## Traps
 
@@ -61,7 +61,7 @@ A kernel stack overflow is a store page fault on the guard page (see "Memory map
 - the supervisor timer interrupt: prints `tick` and re-arms the timer. `sepc` already points at the interrupted instruction, so it is left alone. With the `boot-test` feature it powers the machine off after the first `tick` instead (see "Boot test");
 - the supervisor external interrupt: claims the source from the PLIC, runs its driver (`uart::handle_interrupt`), then completes it. See "External interrupts" below;
 - breakpoints from S-mode: advances `sepc` past the `ebreak` (2 or 4 bytes, from the instruction's low bits). A breakpoint from U-mode panics, because the kernel cannot read a user page to measure the instruction;
-- environment calls from U-mode (`scause` 8): prints the system call number from the saved `a7` and advances `sepc` by 4, past the `ecall`.
+- environment calls from U-mode (`scause` 8): prints the system call number from the saved `a7`, allocates and frees one page through `page::ALLOCATOR` to show that the handler reaches the allocator, and advances `sepc` by 4, past the `ecall`.
 
 Every other cause panics with its name, `scause`, `sepc` and `stval`.
 
@@ -127,7 +127,18 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 - `alloc` pops the head and zeroes the page. It returns `None` when RAM is exhausted.
 - `free` pushes the page back, so the next `alloc` returns the page freed last. It panics on an address that is not a page boundary inside free RAM, but does not detect a page freed twice.
 
-`kmain` owns the allocator and lends it by `&mut`. There is no global, so the trap handler cannot reach it and an interrupt can never land in the middle of a list update.
+The allocator is a global, `page::ALLOCATOR`, behind an `InterruptLock` (see "Locking"), so `kmain` and the trap handler both reach it. A static is built at compile time and `Allocator::new` needs the device tree address, so the global starts empty (`alloc` returns `None`) and `kmain` replaces it with `Allocator::new(dtb)` through the lock. `paging` and `user` take the allocator by `&mut`, borrowed from the guard.
+
+## Locking
+
+`InterruptLock<T>` (`src/lock.rs`) wraps a value that both `kmain` and the trap handler use. It stores the value and a `held` flag.
+
+- `lock` clears `sstatus.SIE` with one `csrrci`, which also returns the previous value, then sets `held`. It returns a guard that dereferences to the value.
+- Dropping the guard clears `held`, then sets `sstatus.SIE` again only if it was set when the lock was taken. The kernel never sets `SIE` today, so no guard ever enables interrupts.
+- The lock never waits. If `held` is already set, `lock` panics: on one hart the holder, whether the caller itself or the code a trap interrupted, cannot run again before `lock` returns, so waiting would never end. The panic message carries the location of the `lock` call. Interrupts are masked while the lock is held, so the only trap that can find it held is an exception raised inside the critical section.
+- The guard cannot move to another hart or be shared: it restores the interrupt state of the hart that took it.
+
+`held` is an atomic, so two harts can never both get the value: the second `lock` panics. That is what makes the global sound, but it is not a spinlock. Several harts need one that waits (roadmap D).
 
 ## Virtual memory
 
@@ -161,7 +172,8 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
 | `src/main.rs` | `kmain`, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
 | `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame`, `trap_handler`, cause names, `enter_user`, `disable_interrupts` |
-| `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free` |
+| `src/lock.rs` | `InterruptLock`: a value reached with interrupts masked, one holder at a time |
+| `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free`, and the global `ALLOCATOR` |
 | `src/paging.rs` | `AddressSpace`: Sv39 page tables, the kernel's identity mapping (`kernel`), `map_user`, `activate` (writes `satp`) |
 | `src/user.rs` | The user program and `load`, which maps its code and stack pages |
 | `src/timer.rs` | Supervisor timer: `init`, `arm` (programs `stimecmp`) |
@@ -218,21 +230,23 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 
 ## Invariants to keep in mind
 
-- Only hart 0 runs Rust code. There is one kernel stack, one trap stack and no locking, so starting other harts needs both stacks per hart and a lock around the UART.
+- Only hart 0 runs Rust code. There is one kernel stack, one trap stack and no lock that waits (`InterruptLock` panics when it is held), so starting other harts needs both stacks per hart, a real spinlock and a lock around the UART.
 - Everything the kernel touches must be in the identity mapping built by `AddressSpace::kernel`. A new MMIO device needs its block mapped there, or its first access is a page fault.
 - QEMU does not stop the hart inside the write that powers it off: it records a shutdown request, and the hart may run a little longer. `test_device::power_off` never returns, and its callers run with interrupts masked (the trap handler and the panic handler), so nothing reaches the console after the write.
 - The permission zones rely on `linker.ld` starting `.rodata` and `.data` on a page boundary. A section placed between them inherits the zone it lands in.
 - Page tables are never freed and mappings never removed. Removing or changing a mapping on a live address space will need an `sfence.vma`.
 - The guard page under the kernel stack only exists once paging is on: an overflow before `AddressSpace::activate` runs silently into the trap stack and the kernel image. It is one page, so a single stack frame larger than 4 KiB can step over it into the trap stack without faulting.
-- The trap stack has no guard page. The panic path uses about 2 KiB of its 16 KiB in a debug build. An overflow would run into `.bss` and `.data` (empty today), then fault on the read-only zone: the handler restarts at `_trap_stack_top` and panics with a store page fault whose `stval` is in the read-only zone.
+- The trap stack has no guard page. The panic path uses about 2 KiB of its 16 KiB in a debug build. An overflow would run into `.bss`, which holds `page::ALLOCATOR`, then fault on the read-only zone: the handler restarts at `_trap_stack_top` and panics with a store page fault whose `stval` is in the read-only zone.
 - A trap handler that faults on every entry (the UART unmapped, say) restarts at `_trap_stack_top` each time and loops silently.
 - `sscratch` holds the stack pointer the next trap starts on: `_trap_stack_top` while kernel code runs, the kernel stack pointer while U-mode runs. Two windows in S-mode break the rule: the start of `trap_entry`, where it holds the interrupted `sp` until the registers are saved, and the end of `trap_entry` and `enter_user`, from the write of `sscratch` to the `sret`. A trap taken in either window would pick the wrong stack, which is why `sstatus.SIE` must stay clear there.
-- There is one kernel stack. A trap from U-mode always finds it at the depth `enter_user` left it, so nothing in `kmain`'s frame is overwritten, and the page allocator and address space it owns stay alive but unreachable.
+- There is one kernel stack. A trap from U-mode always finds it at the depth `enter_user` left it, so nothing in `kmain`'s frame is overwritten. Nothing in that frame is reachable from the trap handler, so state the handler needs must be a global.
 - The kernel never touches a user page through its user virtual address: `sstatus.SUM` is clear, so that access from S-mode is a page fault. It uses the identity mapping of the same physical page.
 - The user program is trusted: any exception it raises other than `ecall` panics the kernel.
 - `sstatus.SIE` is never set, so interrupts only land while U-mode runs, never in kernel code. `trap_entry` saves only integer registers. That is safe because `mstatus.FS` is Off after reset: a floating-point instruction would trap as illegal instead of corrupting state.
 - The UART has no lock. Every print happens with `sstatus.SIE` clear, in `kmain` or in the trap handler, so no line is interrupted by another. The panic handler still calls `trap::disable_interrupts` before printing, so that it stays correct if kernel code later runs with interrupts on. It also clears `sie`: `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and the unarmed timer stays pending, so `halt` would otherwise spin at full speed.
-- The page allocator has no lock and is only reachable through `kmain`'s `&mut`. Allocating from the trap handler (system calls, page faults) will need a global behind a lock that also disables interrupts.
+- An `InterruptLock` guard must be dropped before `trap::enter_user`, which never returns: the lock would stay held and the first `lock` in the trap handler would panic. `kmain` drops its guard before `enter_user` for that reason.
+- The panic handler must not take an `InterruptLock`. A panic can start while one is held, and no guard is dropped after it (the target aborts on panic, and the handler never returns), so the lock stays held. Nothing runs afterwards, so that is harmless as long as the handler only prints.
+- `InterruptLock` guards must be dropped in the reverse order of their locks, which scoping does by default. There is no nesting count: with interrupts on, dropping the outer guard first would enable them while the inner lock is still held. Only one lock exists today.
 - The RAM size is the `LENGTH` of `RAM` in `linker.ld`, not read from the device tree. Running QEMU with a different `-m` needs that value changed.
 - A fault before `trap::init` runs (`stvec = 0`), or in M-mode (`mtvec = 0`), still loops silently at address 0. Use GDB to see where it started.
 
@@ -253,10 +267,10 @@ Done:
 - [x] Boot test: the kernel powers QEMU off through the test device at `0x10_0000` with an exit code, and a script compares the console output with the expected one
 - [x] Boot test in CI, for the debug and release builds
 - [x] Dedicated trap stack and a guard page under the kernel stack
+- [x] Interrupt-disabling lock, so the trap handler can reach the page allocator
 
 A. Kernel foundations:
 
-- [ ] Interrupt-disabling lock, so the trap handler can reach the page allocator
 - [ ] Kernel heap: `GlobalAlloc` on top of `page::Allocator`, which brings in the `alloc` crate (`Box`, `Vec`)
 - [ ] Device tree parsing: RAM size, timer frequency, MMIO addresses
 

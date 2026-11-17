@@ -1,6 +1,8 @@
 use core::ops::Range;
 use core::ptr::{self, NonNull};
 
+use crate::lock::InterruptLock;
+
 pub const PAGE_SIZE: usize = 4096;
 const FDT_MAGIC: u32 = 0xd00d_feed;
 
@@ -21,7 +23,17 @@ pub struct Allocator {
     head: Option<NonNull<FreePage>>,
 }
 
+// SAFETY: the allocator exclusively owns the pages on its list, and nothing ties them to a hart.
+unsafe impl Send for Allocator {}
+
+/// Holds no page until `kmain` replaces it with `Allocator::new`.
+pub static ALLOCATOR: InterruptLock<Allocator> = InterruptLock::new(Allocator::empty());
+
 impl Allocator {
+    const fn empty() -> Self {
+        Self { head: None }
+    }
+
     /// # Safety
     ///
     /// Must be called at most once, and `dtb` must be the address of the device tree blob. The
@@ -35,7 +47,7 @@ impl Allocator {
     pub unsafe fn new(dtb: usize) -> Self {
         // SAFETY: the caller guarantees `dtb` points to a device tree blob.
         let reserved = unsafe { device_tree_pages(dtb) };
-        let mut allocator = Self { head: None };
+        let mut allocator = Self::empty();
         // Pushed from the top down, so pages are handed out in ascending order.
         for addr in free_ram().step_by(PAGE_SIZE).rev() {
             if reserved.contains(&addr) {

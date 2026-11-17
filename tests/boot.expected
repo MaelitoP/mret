@@ -4,4 +4,5 @@ allocated pages at 0x? and 0x?
 freed 0x?, next allocation reuses 0x?
 paging on (Sv39, identity-mapped)
 ecall from U-mode: syscall 42
+trap handler allocated and freed page 0x?
 tick
