@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -12,3 +12,6 @@ jobs:
       - run: cargo clippy -- -D warnings
       - run: cargo build
       - run: cargo build --release
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends qemu-system-riscv
+      - run: python3 tests/boot.py
+      - run: python3 tests/boot.py --release

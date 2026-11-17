@@ -160,7 +160,7 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `build.rs` | Passes `linker.ld` to the linker |
 | `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, the components (`clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustfmt`) |
-| `.github/workflows/ci.yml` | CI: format, lint and build checks on every push and pull request |
+| `.github/workflows/ci.yml` | CI: format, lint and build checks, then the boot test, on every push and pull request |
 
 ## Build pipeline
 
@@ -189,15 +189,18 @@ When the expected output changes, edit `tests/boot.expected` by hand.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every push and pull request, in one job on `ubuntu-latest`:
+`.github/workflows/ci.yml` runs on every push and pull request, in one job on `ubuntu-26.04`:
 
 1. `rustup toolchain install` installs the toolchain pinned in `rust-toolchain.toml`. `clippy` and `rustfmt` are listed there because the runner's rustup uses the minimal profile, which leaves them out.
 2. `cargo fmt --check`
 3. `cargo clippy -- -D warnings`, which denies rustc warnings as well as clippy's
 4. `cargo build`
 5. `cargo build --release`
+6. `apt-get update`, then `apt-get install qemu-system-riscv`, which provides `qemu-system-riscv64` (QEMU 10.2)
+7. `python3 tests/boot.py`
+8. `python3 tests/boot.py --release`
 
-CI does not boot the kernel yet: QEMU joins the workflow in the "Boot test in CI" step of the roadmap.
+The runner is pinned instead of `ubuntu-latest` so that neither the package name nor the QEMU version changes when the label moves to another Ubuntu release: on 24.04, `qemu-system-riscv64` is in `qemu-system-misc` (QEMU 8.2). The install skips the recommended packages (disk tools, display modules, UEFI and PXE firmware), which a `-nographic`, `-bios none` boot does not use.
 
 ## Invariants to keep in mind
 
@@ -232,6 +235,7 @@ Done:
 - [x] First U-mode code: user mappings (PTE `U` bit), trap frame, `sret` to U-mode, `ecall` back (Marz 6–7, first step)
 - [x] CI on every push: `cargo fmt --check`, `cargo clippy` with warnings denied, debug and release builds
 - [x] Boot test: the kernel powers QEMU off through the test device at `0x10_0000` with an exit code, and a script compares the console output with the expected one
+- [x] Boot test in CI, for the debug and release builds
 
 A. Kernel foundations:
 
@@ -260,9 +264,8 @@ D. Beyond the course:
 - [ ] SMP: start harts 1–3, a stack per hart, a real spinlock
 - [ ] Higher-half kernel
 
-T. Tests and CI (interleaved with the chapters above, the first one right after the boot test):
+T. Tests and CI (interleaved with the chapters above):
 
-- [ ] Boot test in CI, for the debug and release builds
 - [ ] Host unit tests (`cargo test`) for the logic that needs no hardware: Sv39 index and entry encoding, device tree parsing
 - [ ] In-kernel benchmarks under QEMU's deterministic instruction counting, checked in CI: cost per operation against a committed baseline, and cost at N against 2N to catch a change of algorithmic complexity
 - [ ] Size budgets in CI: kernel image size and boot instruction count must stay under a committed limit
