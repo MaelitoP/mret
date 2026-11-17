@@ -1,7 +1,10 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod boot;
+mod heap;
 mod lock;
 mod page;
 mod paging;
@@ -12,6 +15,8 @@ mod trap;
 mod uart;
 mod user;
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::panic::PanicInfo;
 use uart::println;
@@ -37,6 +42,7 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // `enter_user` never returns: a guard still alive there would keep the lock held forever.
     drop(pages);
     println!("paging on (Sv39, identity-mapped)");
+    demonstrate_heap();
     timer::init();
     plic::init();
     // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, and `user::load` mapped the entry
@@ -61,6 +67,33 @@ fn demonstrate_pages(pages: &mut page::Allocator) {
         pages.free(second);
         pages.free(reused);
     }
+}
+
+fn demonstrate_heap() {
+    let boxed = Box::new(42u64);
+    let first = &raw const *boxed;
+    println!("boxed {boxed} at {first:p}");
+    drop(boxed);
+    let reused = Box::new(7u64);
+    assert_eq!(&raw const *reused, first, "freed block was not reused");
+    println!("freed the box, next box reuses {reused:p}");
+    // Pushed one at a time so the vector grows through realloc.
+    let mut squares = Vec::new();
+    for n in 0..100u64 {
+        squares.push(n * n);
+    }
+    println!(
+        "vector of {} squares at {:p}, sum {}",
+        squares.len(),
+        squares.as_ptr(),
+        squares.iter().sum::<u64>()
+    );
+    let mut page_sized = Vec::<u8>::with_capacity(page::PAGE_SIZE);
+    assert!(
+        page_sized.try_reserve_exact(page::PAGE_SIZE + 1).is_err(),
+        "a request above one page was served"
+    );
+    println!("a request above one page fails");
 }
 
 #[panic_handler]

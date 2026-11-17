@@ -27,7 +27,7 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, fills the page allocator and demonstrates it, builds the kernel address space, maps the user program into it (`user::load`) and turns paging on, arms the timer, sets up the PLIC, then drops to U-mode with `trap::enter_user`. From then on the kernel only runs in the trap handler.
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, fills the page allocator and demonstrates it, builds the kernel address space, maps the user program into it (`user::load`) and turns paging on, demonstrates the kernel heap, arms the timer, sets up the PLIC, then drops to U-mode with `trap::enter_user`. From then on the kernel only runs in the trap handler.
 
 ## Traps
 
@@ -121,13 +121,26 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 
 ## Physical memory
 
-`page::Allocator` (`src/page.rs`) hands out the RAM between `_free_ram_start` and `_ram_end` one 4 KiB page at a time. It is a free list threaded through the free pages themselves: the first word of each free page holds the address of the next one, and the allocator only stores the head. It needs no memory of its own, and `alloc` and `free` are O(1). It cannot allocate several contiguous pages, which nothing needs yet.
+`page::Allocator` (`src/page.rs`) hands out the RAM between `_free_ram_start` and `_ram_end` one 4 KiB page at a time. It is a free list threaded through the free pages themselves: the first word of each free page holds the address of the next one, and the allocator only stores the head. It needs no memory of its own, and `alloc` and `free` are O(1). It cannot allocate several contiguous pages, which is why the kernel heap refuses a request above one page.
 
 - `Allocator::new(dtb)` pushes every page of the range onto the list, from the top down so that pages come out in ascending order. It skips the pages that hold the device tree: the blob's header gives its size (`totalsize`, big-endian, after the `0xd00dfeed` magic), and a wrong magic panics.
 - `alloc` pops the head and zeroes the page. It returns `None` when RAM is exhausted.
 - `free` pushes the page back, so the next `alloc` returns the page freed last. It panics on an address that is not a page boundary inside free RAM, but does not detect a page freed twice.
 
 The allocator is a global, `page::ALLOCATOR`, behind an `InterruptLock` (see "Locking"), so `kmain` and the trap handler both reach it. A static is built at compile time and `Allocator::new` needs the device tree address, so the global starts empty (`alloc` returns `None`) and `kmain` replaces it with `Allocator::new(dtb)` through the lock. `paging` and `user` take the allocator by `&mut`, borrowed from the guard.
+
+## Kernel heap
+
+`src/heap.rs` registers a `#[global_allocator]`, which links the `alloc` crate: kernel code can use `Box` and `Vec`. The heap takes whole pages from `page::ALLOCATOR` and splits them into blocks.
+
+- Size classes: 10 classes of blocks, from 8 bytes (one pointer, the smallest block that can hold a free list link) to 4096 bytes, each twice the previous one. A request is served from the class of `max(size, alignment)` rounded up to a power of two (`class_of`).
+- Each class has a free list threaded through its free blocks, as in `page::Allocator`: the first word of a free block holds the address of the next one. `alloc` pops the head and `dealloc` pushes the block back, both O(1), so the block freed last is handed out first.
+- Refill: when a class's list is empty, `alloc` takes one page from `page::ALLOCATOR` and carves it into blocks of that class. Pages are aligned to 4096, so every block is aligned to its own size, which covers any alignment up to the block size.
+- A request above one page, in size or in alignment, gets a null pointer: pages from `page::Allocator` are not contiguous. A `Vec` can never hold more than 4096 bytes, and the `push` that would grow it past that fails.
+- Pages never go back to `page::ALLOCATOR`, and a block never changes class: memory freed in one class is only reused by that class.
+- Out of memory (a null pointer from `alloc`): `Box::new` and `Vec::push` call `handle_alloc_error`, which on stable Rust panics with `memory allocation of N bytes failed` through the kernel's panic handler. `Vec::try_reserve` returns the error instead.
+
+The free lists sit behind their own `InterruptLock`. `alloc` takes it first and, on a refill only, takes `page::ALLOCATOR` inside it; `dealloc` takes only the heap's lock.
 
 ## Locking
 
@@ -170,10 +183,11 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | File | Role |
 |------|------|
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
-| `src/main.rs` | `kmain`, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
+| `src/main.rs` | `kmain`, the page and heap demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
 | `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame`, `trap_handler`, cause names, `enter_user`, `disable_interrupts` |
 | `src/lock.rs` | `InterruptLock`: a value reached with interrupts masked, one holder at a time |
 | `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free`, and the global `ALLOCATOR` |
+| `src/heap.rs` | Kernel heap: the `#[global_allocator]`, size classes of blocks carved from pages of `page::ALLOCATOR` |
 | `src/paging.rs` | `AddressSpace`: Sv39 page tables, the kernel's identity mapping (`kernel`), `map_user`, `activate` (writes `satp`) |
 | `src/user.rs` | The user program and `load`, which maps its code and stack pages |
 | `src/timer.rs` | Supervisor timer: `init`, `arm` (programs `stimecmp`) |
@@ -246,7 +260,10 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - The UART has no lock. Every print happens with `sstatus.SIE` clear, in `kmain` or in the trap handler, so no line is interrupted by another. The panic handler still calls `trap::disable_interrupts` before printing, so that it stays correct if kernel code later runs with interrupts on. It also clears `sie`: `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and the unarmed timer stays pending, so `halt` would otherwise spin at full speed.
 - An `InterruptLock` guard must be dropped before `trap::enter_user`, which never returns: the lock would stay held and the first `lock` in the trap handler would panic. `kmain` drops its guard before `enter_user` for that reason.
 - The panic handler must not take an `InterruptLock`. A panic can start while one is held, and no guard is dropped after it (the target aborts on panic, and the handler never returns), so the lock stays held. Nothing runs afterwards, so that is harmless as long as the handler only prints.
-- `InterruptLock` guards must be dropped in the reverse order of their locks, which scoping does by default. There is no nesting count: with interrupts on, dropping the outer guard first would enable them while the inner lock is still held. Only one lock exists today.
+- `InterruptLock` guards must be dropped in the reverse order of their locks, which scoping does by default. There is no nesting count: with interrupts on, dropping the outer guard first would enable them while the inner lock is still held. Two locks exist, `page::ALLOCATOR` and the heap's, and the only nesting is the heap's lock, then `page::ALLOCATOR`, in `Heap::alloc`.
+- Nothing may allocate from the heap (`Box`, `Vec`) while holding the `page::ALLOCATOR` guard: a refill would lock `page::ALLOCATOR` a second time and panic. `kmain` runs its heap demonstration after dropping the guard for that reason.
+- The panic handler must not allocate, for the same reason it must not take an `InterruptLock`: a panic can start inside the heap, with its lock held. It formats the message straight to the UART, with no `format!` and no `String`.
+- The trap handler does not use the heap yet. It could: interrupts only land while U-mode runs, so only an exception raised inside the heap can find its lock held, and every exception but an S-mode breakpoint panics.
 - The RAM size is the `LENGTH` of `RAM` in `linker.ld`, not read from the device tree. Running QEMU with a different `-m` needs that value changed.
 - A fault before `trap::init` runs (`stvec = 0`), or in M-mode (`mtvec = 0`), still loops silently at address 0. Use GDB to see where it started.
 
@@ -268,10 +285,10 @@ Done:
 - [x] Boot test in CI, for the debug and release builds
 - [x] Dedicated trap stack and a guard page under the kernel stack
 - [x] Interrupt-disabling lock, so the trap handler can reach the page allocator
+- [x] Kernel heap: `GlobalAlloc` on top of `page::Allocator`, which brings in the `alloc` crate (`Box`, `Vec`)
 
 A. Kernel foundations:
 
-- [ ] Kernel heap: `GlobalAlloc` on top of `page::Allocator`, which brings in the `alloc` crate (`Box`, `Vec`)
 - [ ] Device tree parsing: RAM size, timer frequency, MMIO addresses
 
 B. Processes (Marz 6–8):

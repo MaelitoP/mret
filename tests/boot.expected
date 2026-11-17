@@ -3,6 +3,10 @@ device tree at 0x?
 allocated pages at 0x? and 0x?
 freed 0x?, next allocation reuses 0x?
 paging on (Sv39, identity-mapped)
+boxed 42 at 0x?
+freed the box, next box reuses 0x?
+vector of 100 squares at 0x?, sum 328350
+a request above one page fails
 ecall from U-mode: syscall 42
 trap handler allocated and freed page 0x?
 tick
