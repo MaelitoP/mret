@@ -48,7 +48,7 @@ A trap is the CPU leaving the current instruction stream: an exception (caused b
 
 `trap_handler` handles:
 
-- the supervisor timer interrupt: prints `tick` and re-arms the timer. `sepc` already points at the interrupted instruction, so it is left alone;
+- the supervisor timer interrupt: prints `tick` and re-arms the timer. `sepc` already points at the interrupted instruction, so it is left alone. With the `boot-test` feature it powers the machine off after the first `tick` instead (see "Boot test");
 - the supervisor external interrupt: claims the source from the PLIC, runs its driver (`uart::handle_interrupt`), then completes it. See "External interrupts" below;
 - breakpoints from S-mode: advances `sepc` past the `ebreak` (2 or 4 bytes, from the instruction's low bits). A breakpoint from U-mode panics, because the kernel cannot read a user page to measure the instruction;
 - environment calls from U-mode (`scause` 8): prints the system call number from the saved `a7` and advances `sepc` by 4, past the `ecall`.
@@ -95,6 +95,7 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 | Address | What |
 |---------|------|
 | `0x0000_1000` | QEMU reset code (ROM) |
+| `0x0010_0000` | Test device (MMIO): writing `0x5555` or `0x3333` powers QEMU off |
 | `0x0c00_0000` | PLIC (MMIO) |
 | `0x1000_0000` | NS16550A UART (MMIO) |
 | `0x8000_0000` | Start of RAM; `_start` lives here |
@@ -131,6 +132,7 @@ The kernel runs with Sv39 paging on: a virtual address is 39 bits, translated by
 | `_data_start.._ram_end` (`.data`, `.bss`, stack, free RAM, device tree) | read, write |
 | `uart::MMIO` (one page) | read, write |
 | `plic::MMIO` (6 MiB) | read, write |
+| `test_device::MMIO` (one page) | read, write |
 
 Mapping 128 MiB in 4 KiB pages takes 64 last-level tables, about 70 pages of tables in total.
 
@@ -143,7 +145,7 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | File | Role |
 |------|------|
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
-| `src/main.rs` | `kmain`, panic handler (interrupts off, print, halt), `halt` |
+| `src/main.rs` | `kmain`, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
 | `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame`, `trap_handler`, cause names, `enter_user`, `disable_interrupts` |
 | `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free` |
 | `src/paging.rs` | `AddressSpace`: Sv39 page tables, the kernel's identity mapping (`kernel`), `map_user`, `activate` (writes `satp`) |
@@ -151,6 +153,9 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `src/timer.rs` | Supervisor timer: `init`, `arm` (programs `stimecmp`) |
 | `src/plic.rs` | PLIC driver for hart 0's S-mode context: `init`, `claim`, `complete` |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!`, `handle_interrupt` (echoes received bytes) |
+| `src/test_device.rs` | QEMU's test device: `power_off` ends the emulation with an exit code |
+| `tests/boot.py` | Boot test: runs the kernel under QEMU, checks the console output and the exit code |
+| `tests/boot.expected` | Console output the boot test expects, with every hexadecimal value masked as `0x?` |
 | `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_stack_top` / `_free_ram_start` / `_ram_end` symbols |
 | `build.rs` | Passes `linker.ld` to the linker |
 | `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
@@ -160,6 +165,27 @@ Any access outside these ranges, or against their permissions, raises a page fau
 ## Build pipeline
 
 `cargo build` compiles for `riscv64gc-unknown-none-elf` (`no_std`, `no_main`, panic aborts) and links with Rust's built-in `rust-lld` using `linker.ld`. No GNU cross toolchain is involved. `cargo run` hands the ELF to `qemu-system-riscv64 -kernel`, which loads it at its link addresses.
+
+## Boot test
+
+`python3 tests/boot.py` boots the debug build in QEMU and fails unless the console output and the exit code are the expected ones; `python3 tests/boot.py --release` does the same for the release build. Any argument is passed to `cargo run`.
+
+The kernel never stops by itself, so the script builds it with the `boot-test` Cargo feature, which adds two power-offs through QEMU's test device (`src/test_device.rs`, one 32-bit register at `0x10_0000`):
+
+- the trap handler powers off with success right after printing the first `tick`. Writing `0x5555` makes QEMU exit with status 0;
+- the panic handler powers off with failure after printing the message. Writing `0x3333 | 1 << 16` makes QEMU exit with status 1.
+
+Without the feature neither happens: `cargo run` ticks until QEMU is quit, and a panic leaves the hart halted, where GDB can inspect it. Both call sites test `cfg!(feature = "boot-test")`, not `#[cfg]`, so the default build that CI lints still compiles them.
+
+The script then checks three things:
+
+- the output, compared with `tests/boot.expected` after replacing every hexadecimal value by `0x?`: the page addresses depend on the size of the kernel image, so they differ between the debug and release builds;
+- the exit code, which must be 0;
+- that QEMU exits within 120 seconds, build included. After that the script kills QEMU and fails.
+
+The first tick comes one second of guest time after `timer::init`, and the expected output has the user program's `ecall` line before it. The script runs QEMU with `-icount shift=10`, which advances guest time by 1024 ns per executed instruction instead of following the host clock: the tick always lands about a million instructions after the `ecall`, however slow the host is, and the test does not wait a real second.
+
+When the expected output changes, edit `tests/boot.expected` by hand.
 
 ## CI
 
@@ -177,6 +203,7 @@ CI does not boot the kernel yet: QEMU joins the workflow in the "Boot test in CI
 
 - Only hart 0 runs Rust code. There is one stack and no locking, so starting other harts needs a stack per hart and a lock around the UART.
 - Everything the kernel touches must be in the identity mapping built by `AddressSpace::kernel`. A new MMIO device needs its block mapped there, or its first access is a page fault.
+- QEMU does not stop the hart inside the write that powers it off: it records a shutdown request, and the hart may run a little longer. `test_device::power_off` never returns, and its callers run with interrupts masked (the trap handler and the panic handler), so nothing reaches the console after the write.
 - The permission zones rely on `linker.ld` starting `.rodata` and `.data` on a page boundary. A section placed between them inherits the zone it lands in.
 - Page tables are never freed and mappings never removed. Removing or changing a mapping on a live address space will need an `sfence.vma`.
 - The stack has no guard page. `.data` and `.bss` are empty today, so the stack sits directly above the read-only zone: an overflow in the kernel raises a store page fault, `trap_entry` pushes onto the same stack and faults again, and the hart loops silently. Once those sections have content, an overflow corrupts them first.
@@ -204,6 +231,7 @@ Done:
 - [x] External interrupts (PLIC, UART source only), timer via Sstc instead of the CLINT (Marz 5)
 - [x] First U-mode code: user mappings (PTE `U` bit), trap frame, `sret` to U-mode, `ecall` back (Marz 6–7, first step)
 - [x] CI on every push: `cargo fmt --check`, `cargo clippy` with warnings denied, debug and release builds
+- [x] Boot test: the kernel powers QEMU off through the test device at `0x10_0000` with an exit code, and a script compares the console output with the expected one
 
 A. Kernel foundations:
 
@@ -232,9 +260,8 @@ D. Beyond the course:
 - [ ] SMP: start harts 1–3, a stack per hart, a real spinlock
 - [ ] Higher-half kernel
 
-T. Tests and CI (interleaved with the chapters above, the first two right after the first U-mode step):
+T. Tests and CI (interleaved with the chapters above, the first one right after the boot test):
 
-- [ ] Boot test: the kernel powers QEMU off through the test device at `0x10_0000` with an exit code, and a script compares the console output with the expected one
 - [ ] Boot test in CI, for the debug and release builds
 - [ ] Host unit tests (`cargo test`) for the logic that needs no hardware: Sv39 index and entry encoding, device tree parsing
 - [ ] In-kernel benchmarks under QEMU's deterministic instruction counting, checked in CI: cost per operation against a committed baseline, and cost at N against 2N to catch a change of algorithmic complexity

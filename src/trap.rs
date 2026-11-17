@@ -2,6 +2,7 @@ use core::arch::{asm, global_asm, naked_asm};
 use core::ptr;
 
 use crate::plic;
+use crate::test_device::{self, ExitCode};
 use crate::timer;
 use crate::uart::{self, println};
 
@@ -127,6 +128,9 @@ extern "C" fn trap_handler(frame: &TrapFrame) {
     match scause {
         SUPERVISOR_TIMER_INTERRUPT => {
             println!("tick");
+            if cfg!(feature = "boot-test") {
+                test_device::power_off(ExitCode::Success);
+            }
             timer::arm();
         }
         SUPERVISOR_EXTERNAL_INTERRUPT => external_interrupt(),

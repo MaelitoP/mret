@@ -5,6 +5,7 @@ mod boot;
 mod page;
 mod paging;
 mod plic;
+mod test_device;
 mod timer;
 mod trap;
 mod uart;
@@ -26,8 +27,8 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     let mut space =
         paging::AddressSpace::kernel(&mut pages).expect("free RAM holds the page tables");
     user::load(&mut space, &mut pages).expect("free RAM holds the user program");
-    // SAFETY: `space` identity-maps the kernel image, all of RAM and the UART and PLIC blocks,
-    // which is everything the kernel touches.
+    // SAFETY: `space` identity-maps the kernel image, all of RAM and the UART, PLIC and test device
+    // blocks, which is everything the kernel touches.
     unsafe { space.activate() };
     println!("paging on (Sv39, identity-mapped)");
     timer::init();
@@ -62,6 +63,9 @@ fn panic(info: &PanicInfo) -> ! {
     // wfi wakes on any interrupt enabled in sie even with SIE clear, and the timer stays pending forever.
     unsafe { asm!("csrw sie, zero") };
     println!("{info}");
+    if cfg!(feature = "boot-test") {
+        test_device::power_off(test_device::ExitCode::Failure);
+    }
     halt()
 }
 

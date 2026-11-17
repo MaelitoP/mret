@@ -3,6 +3,9 @@ name = "mret"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+boot-test = []
+
 [[bin]]
 name = "mret"
 test = false

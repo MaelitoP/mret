@@ -4,6 +4,7 @@ use core::ptr::{self, NonNull};
 
 use crate::page::{self, PAGE_SIZE};
 use crate::plic;
+use crate::test_device;
 use crate::uart;
 
 const LEVELS: usize = 3;
@@ -105,7 +106,7 @@ pub struct AddressSpace {
 
 impl AddressSpace {
     /// Identity-maps the kernel image (text read/execute, rodata read-only, the rest read/write),
-    /// the rest of RAM, and the UART and PLIC blocks.
+    /// the rest of RAM, and the UART, PLIC and test device blocks.
     pub fn kernel(pages: &mut page::Allocator) -> Result<Self, OutOfMemory> {
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
         let mut space = Self { root };
@@ -118,6 +119,7 @@ impl AddressSpace {
         space.identity_map(pages, data_start..ram_end, Permissions::ReadWrite)?;
         space.identity_map(pages, uart::MMIO, Permissions::ReadWrite)?;
         space.identity_map(pages, plic::MMIO, Permissions::ReadWrite)?;
+        space.identity_map(pages, test_device::MMIO, Permissions::ReadWrite)?;
         Ok(space)
     }
 
