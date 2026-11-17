@@ -27,8 +27,9 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     let mut space =
         paging::AddressSpace::kernel(&mut pages).expect("free RAM holds the page tables");
     user::load(&mut space, &mut pages).expect("free RAM holds the user program");
-    // SAFETY: `space` identity-maps the kernel image, all of RAM and the UART, PLIC and test device
-    // blocks, which is everything the kernel touches.
+    // SAFETY: `space` identity-maps the kernel image, all of RAM except the guard page under the
+    // kernel stack, and the UART, PLIC and test device blocks, which is everything the kernel
+    // touches.
     unsafe { space.activate() };
     println!("paging on (Sv39, identity-mapped)");
     timer::init();

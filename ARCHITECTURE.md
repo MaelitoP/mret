@@ -37,14 +37,24 @@ A trap is the CPU leaving the current instruction stream: an exception (caused b
 2. records the interrupted mode in `sstatus.SPP` (0 for U-mode, 1 for S-mode) and clears `sstatus.SIE`, so no interrupt nests inside the handler;
 3. jumps to `stvec`.
 
-`trap::init` points `stvec` at `trap_entry` (direct mode: one handler for every cause). `trap_entry` (`global_asm!` in `src/trap.rs`) must find a kernel stack before it can save anything, and a trap from U-mode arrives with the user's `sp`. `sscratch` solves it: it holds 0 while the kernel runs and the kernel stack pointer while U-mode runs.
+`trap::init` points `stvec` at `trap_entry` (direct mode: one handler for every cause). `trap_entry` (`global_asm!` in `src/trap.rs`) must find a valid stack before it can save anything: a trap from U-mode arrives with the user's `sp`, and a trap from the kernel may be the kernel stack overflowing. `sscratch` solves it: it holds the stack pointer the next trap starts on, the top of the trap stack (`_trap_stack_top`) while the kernel runs and the kernel stack pointer while U-mode runs.
 
-1. `trap_entry` swaps `sp` and `sscratch`. A non-zero `sp` is the kernel stack: the trap came from U-mode. A zero `sp` means the trap came from the kernel, and `trap_entry` takes its stack pointer back from `sscratch`.
-2. It pushes a `TrapFrame`: the 31 integer registers `x1` to `x31`, the interrupted `sp` included. All of them are saved, not only the caller-saved ones, because they belong to the user program. It writes 0 to `sscratch`: the hart is now in the kernel.
+1. `trap_entry` swaps `sp` and `sscratch`: `sp` is now the stack for this trap, with no test and no free register needed.
+2. It pushes a `TrapFrame`: the 31 integer registers `x1` to `x31`, the interrupted `sp` (read back from `sscratch`) included. All of them are saved, not only the caller-saved ones, because they belong to the user program. It writes `_trap_stack_top` to `sscratch`: the hart is now in the kernel.
 3. It calls the Rust `trap_handler` with a pointer to the frame.
 4. If `sstatus.SPP` says the trap returns to U-mode, it puts the kernel stack pointer back in `sscratch`. It restores the 31 registers, `sp` last, and runs `sret`, which returns to `sepc` in the mode held in `SPP`.
 
-`sepc` and `sstatus` stay in their CSRs, not in the frame: no trap nests inside the handler. A nested trap would overwrite both, so the handler must never run an `ebreak` itself.
+Which stack a trap runs on follows from the rule:
+
+| Trap taken from | Stack |
+|-----------------|-------|
+| U-mode | the kernel stack, at the depth `enter_user` left it |
+| S-mode: `kmain`, or the handler of a U-mode trap | the trap stack, from its top |
+| S-mode, already on the trap stack | the trap stack again, from its top: the outer frame and the outer handler's stack are overwritten |
+
+A kernel stack overflow is a store page fault on the guard page (see "Memory map"), taken from S-mode: the handler runs on the trap stack and panics with the fault. Overwriting the outer frame in the last case loses nothing: the outer trap's `sepc` and `sstatus` are already gone, and every trap the handler can take panics (interrupts are masked and it never runs `ebreak`), so the outer trap is never resumed.
+
+`sepc` and `sstatus` stay in their CSRs, not in the frame: a trap taken inside the handler never returns to it. Returning would need both, so the handler must never run an `ebreak` itself.
 
 `trap_handler` handles:
 
@@ -66,7 +76,7 @@ Every other cause panics with its name, `scause`, `sepc` and `stval`.
 
 The program runs at `user::ENTRY`, not at its link address, so it must stay position independent. There is no separate address space yet: the user pages live in the kernel's page tables, and the kernel pages have no `U` bit, so U-mode faults on them.
 
-`trap::enter_user(entry, stack_top)` never returns. It saves the kernel stack pointer in `sscratch`, clears `sstatus.SPP`, sets `sepc` to the entry point and `sp` to the user stack, zeroes every other register so that no kernel value leaks, runs `fence.i` so that instruction fetch sees the copied program, and runs `sret`. The stack `kmain` ran on becomes the stack of every later trap.
+`trap::enter_user(entry, stack_top)` never returns. It saves the kernel stack pointer in `sscratch`, clears `sstatus.SPP`, sets `sepc` to the entry point and `sp` to the user stack, zeroes every other register so that no kernel value leaks, runs `fence.i` so that instruction fetch sees the copied program, and runs `sret`. The stack `kmain` ran on becomes the stack of every later trap from U-mode.
 
 In U-mode the hart takes supervisor interrupts whatever `sstatus.SIE` holds, so the timer and the UART keep working while the user program loops, and the kernel never sets `SIE`.
 
@@ -100,12 +110,14 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 | `0x1000_0000` | NS16550A UART (MMIO) |
 | `0x8000_0000` | Start of RAM; `_start` lives here |
 | | `.text`, `.rodata`, `.data`, `.bss`, in that order; `.rodata` and `.data` start on a page boundary |
-| | `.stack`: 64 KiB, grows down from `_stack_top` |
+| | `.trap_stack`: 16 KiB, grows down from `_trap_stack_top`; traps taken from S-mode run here |
+| `_stack_guard_start` | `.stack` starts with the guard page: 4 KiB, never mapped, so once paging is on a kernel stack overflow is a store page fault |
+| `_stack_guard_end` | The kernel stack (rest of `.stack`): 64 KiB, grows down from `_stack_top` |
 | `_free_ram_start` | Free RAM, in 4 KiB pages, managed by `page::Allocator` |
 | `0x87e0_0000` | Device tree blob, placed by QEMU (passed in `a1`), inside free RAM but never allocated |
 | `0x8800_0000` | End of RAM, `_ram_end` (QEMU default 128 MiB) |
 
-`linker.ld` lays out the kernel image and defines `_text_start`, `_rodata_start` and `_data_start` (the bounds of the three permission zones), `_free_ram_start` (the first page boundary after the stack) and `_ram_end`.
+`linker.ld` lays out the kernel image and defines `_text_start`, `_rodata_start` and `_data_start` (the bounds of the three permission zones), `_stack_guard_start` and `_stack_guard_end` (the guard page, on page boundaries), `_trap_stack_top` and `_stack_top`, `_free_ram_start` (the first page boundary after the kernel stack) and `_ram_end`.
 
 ## Physical memory
 
@@ -129,7 +141,9 @@ The kernel runs with Sv39 paging on: a virtual address is 39 bits, translated by
 |-------|-------------|
 | `_text_start.._rodata_start` (`.text`) | read, execute |
 | `_rodata_start.._data_start` (`.rodata`, `.eh_frame`) | read |
-| `_data_start.._ram_end` (`.data`, `.bss`, stack, free RAM, device tree) | read, write |
+| `_data_start.._stack_guard_start` (`.data`, `.bss`, trap stack) | read, write |
+| `_stack_guard_start.._stack_guard_end` (guard page) | not mapped |
+| `_stack_guard_end.._ram_end` (kernel stack, free RAM, device tree) | read, write |
 | `uart::MMIO` (one page) | read, write |
 | `plic::MMIO` (6 MiB) | read, write |
 | `test_device::MMIO` (one page) | read, write |
@@ -156,7 +170,7 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `src/test_device.rs` | QEMU's test device: `power_off` ends the emulation with an exit code |
 | `tests/boot.py` | Boot test: runs the kernel under QEMU, checks the console output and the exit code |
 | `tests/boot.expected` | Console output the boot test expects, with every hexadecimal value masked as `0x?` |
-| `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_stack_top` / `_free_ram_start` / `_ram_end` symbols |
+| `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_trap_stack_top` / `_stack_guard_*` / `_stack_top` / `_free_ram_start` / `_ram_end` symbols |
 | `build.rs` | Passes `linker.ld` to the linker |
 | `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, the components (`clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustfmt`) |
@@ -168,7 +182,7 @@ Any access outside these ranges, or against their permissions, raises a page fau
 
 ## Boot test
 
-`python3 tests/boot.py` boots the debug build in QEMU and fails unless the console output and the exit code are the expected ones; `python3 tests/boot.py --release` does the same for the release build. Any argument is passed to `cargo run`.
+`python3 tests/boot.py` boots the debug build in QEMU and fails unless the console output and the exit code are the expected ones; `python3 tests/boot.py --release` does the same for the release build. Any argument is passed to `cargo run`. The boot test takes no trap from S-mode, so it does not exercise the trap stack or the guard page.
 
 The kernel never stops by itself, so the script builds it with the `boot-test` Cargo feature, which adds two power-offs through QEMU's test device (`src/test_device.rs`, one 32-bit register at `0x10_0000`):
 
@@ -204,13 +218,15 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 
 ## Invariants to keep in mind
 
-- Only hart 0 runs Rust code. There is one stack and no locking, so starting other harts needs a stack per hart and a lock around the UART.
+- Only hart 0 runs Rust code. There is one kernel stack, one trap stack and no locking, so starting other harts needs both stacks per hart and a lock around the UART.
 - Everything the kernel touches must be in the identity mapping built by `AddressSpace::kernel`. A new MMIO device needs its block mapped there, or its first access is a page fault.
 - QEMU does not stop the hart inside the write that powers it off: it records a shutdown request, and the hart may run a little longer. `test_device::power_off` never returns, and its callers run with interrupts masked (the trap handler and the panic handler), so nothing reaches the console after the write.
 - The permission zones rely on `linker.ld` starting `.rodata` and `.data` on a page boundary. A section placed between them inherits the zone it lands in.
 - Page tables are never freed and mappings never removed. Removing or changing a mapping on a live address space will need an `sfence.vma`.
-- The stack has no guard page. `.data` and `.bss` are empty today, so the stack sits directly above the read-only zone: an overflow in the kernel raises a store page fault, `trap_entry` pushes onto the same stack and faults again, and the hart loops silently. Once those sections have content, an overflow corrupts them first.
-- `sscratch` is 0 while kernel code runs and the kernel stack pointer while U-mode runs. Two windows in S-mode break the rule: the start of `trap_entry`, where it holds the interrupted `sp` until the registers are saved, and the end of `trap_entry` and `enter_user`, from the write of `sscratch` to the `sret`. A trap taken in either window would pick the wrong stack, which is why `sstatus.SIE` must stay clear there.
+- The guard page under the kernel stack only exists once paging is on: an overflow before `AddressSpace::activate` runs silently into the trap stack and the kernel image. It is one page, so a single stack frame larger than 4 KiB can step over it into the trap stack without faulting.
+- The trap stack has no guard page. The panic path uses about 2 KiB of its 16 KiB in a debug build. An overflow would run into `.bss` and `.data` (empty today), then fault on the read-only zone: the handler restarts at `_trap_stack_top` and panics with a store page fault whose `stval` is in the read-only zone.
+- A trap handler that faults on every entry (the UART unmapped, say) restarts at `_trap_stack_top` each time and loops silently.
+- `sscratch` holds the stack pointer the next trap starts on: `_trap_stack_top` while kernel code runs, the kernel stack pointer while U-mode runs. Two windows in S-mode break the rule: the start of `trap_entry`, where it holds the interrupted `sp` until the registers are saved, and the end of `trap_entry` and `enter_user`, from the write of `sscratch` to the `sret`. A trap taken in either window would pick the wrong stack, which is why `sstatus.SIE` must stay clear there.
 - There is one kernel stack. A trap from U-mode always finds it at the depth `enter_user` left it, so nothing in `kmain`'s frame is overwritten, and the page allocator and address space it owns stay alive but unreachable.
 - The kernel never touches a user page through its user virtual address: `sstatus.SUM` is clear, so that access from S-mode is a page fault. It uses the identity mapping of the same physical page.
 - The user program is trusted: any exception it raises other than `ecall` panics the kernel.
@@ -236,10 +252,10 @@ Done:
 - [x] CI on every push: `cargo fmt --check`, `cargo clippy` with warnings denied, debug and release builds
 - [x] Boot test: the kernel powers QEMU off through the test device at `0x10_0000` with an exit code, and a script compares the console output with the expected one
 - [x] Boot test in CI, for the debug and release builds
+- [x] Dedicated trap stack and a guard page under the kernel stack
 
 A. Kernel foundations:
 
-- [ ] Dedicated trap stack and a guard page under the kernel stack
 - [ ] Interrupt-disabling lock, so the trap handler can reach the page allocator
 - [ ] Kernel heap: `GlobalAlloc` on top of `page::Allocator`, which brings in the `alloc` crate (`Box`, `Vec`)
 - [ ] Device tree parsing: RAM size, timer frequency, MMIO addresses
@@ -261,11 +277,12 @@ D. Beyond the course:
 
 - [ ] UART input buffer, `read` system call, a small shell
 - [ ] Handled page faults: lazy allocation, then copy-on-write `fork`
-- [ ] SMP: start harts 1–3, a stack per hart, a real spinlock
+- [ ] SMP: start harts 1–3, a kernel stack and a trap stack per hart, a real spinlock
 - [ ] Higher-half kernel
 
 T. Tests and CI (interleaved with the chapters above):
 
+- [ ] Fault boot tests: a boot variant that must panic with a given cause, starting with the kernel stack overflow
 - [ ] Host unit tests (`cargo test`) for the logic that needs no hardware: Sv39 index and entry encoding, device tree parsing
 - [ ] In-kernel benchmarks under QEMU's deterministic instruction counting, checked in CI: cost per operation against a committed baseline, and cost at N against 2N to catch a change of algorithmic complexity
 - [ ] Size budgets in CI: kernel image size and boot instruction count must stay under a committed limit

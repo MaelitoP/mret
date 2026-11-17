@@ -34,7 +34,15 @@ SECTIONS
         _bss_end = .;
     } > RAM
 
-    .stack (NOLOAD) : ALIGN(16) {
+    .trap_stack (NOLOAD) : ALIGN(4K) {
+        . += 16K;
+        _trap_stack_top = .;
+    } > RAM
+
+    .stack (NOLOAD) : ALIGN(4K) {
+        _stack_guard_start = .;
+        . += 4K;
+        _stack_guard_end = .;
         . += 64K;
         _stack_top = .;
     } > RAM

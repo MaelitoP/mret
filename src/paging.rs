@@ -27,6 +27,8 @@ unsafe extern "C" {
     static _text_start: [u8; 0];
     static _rodata_start: [u8; 0];
     static _data_start: [u8; 0];
+    static _stack_guard_start: [u8; 0];
+    static _stack_guard_end: [u8; 0];
     static _ram_end: [u8; 0];
 }
 
@@ -106,17 +108,21 @@ pub struct AddressSpace {
 
 impl AddressSpace {
     /// Identity-maps the kernel image (text read/execute, rodata read-only, the rest read/write),
-    /// the rest of RAM, and the UART, PLIC and test device blocks.
+    /// the rest of RAM, and the UART, PLIC and test device blocks. The guard page under the kernel
+    /// stack stays unmapped.
     pub fn kernel(pages: &mut page::Allocator) -> Result<Self, OutOfMemory> {
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
         let mut space = Self { root };
         let text_start = (&raw const _text_start).addr();
         let rodata_start = (&raw const _rodata_start).addr();
         let data_start = (&raw const _data_start).addr();
+        let stack_guard_start = (&raw const _stack_guard_start).addr();
+        let stack_guard_end = (&raw const _stack_guard_end).addr();
         let ram_end = (&raw const _ram_end).addr();
         space.identity_map(pages, text_start..rodata_start, Permissions::ReadExecute)?;
         space.identity_map(pages, rodata_start..data_start, Permissions::Read)?;
-        space.identity_map(pages, data_start..ram_end, Permissions::ReadWrite)?;
+        space.identity_map(pages, data_start..stack_guard_start, Permissions::ReadWrite)?;
+        space.identity_map(pages, stack_guard_end..ram_end, Permissions::ReadWrite)?;
         space.identity_map(pages, uart::MMIO, Permissions::ReadWrite)?;
         space.identity_map(pages, plic::MMIO, Permissions::ReadWrite)?;
         space.identity_map(pages, test_device::MMIO, Permissions::ReadWrite)?;

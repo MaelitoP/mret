@@ -34,23 +34,21 @@ global_asm!(
     ".balign 4",
     ".global trap_entry",
     "trap_entry:",
-    // sscratch is 0 in the kernel and the kernel stack pointer in U-mode.
+    // sscratch holds the stack pointer this trap starts on.
     "csrrw sp, sscratch, sp",
-    "bnez sp, 1f",
-    "csrr sp, sscratch",
-    "1:",
     "addi sp, sp, -{frame_size}",
     for_each_register!(r"sd x\n, (\n-1)*8(sp)"),
-    "csrrw t0, sscratch, zero",
+    "la t1, _trap_stack_top",
+    "csrrw t0, sscratch, t1",
     "sd t0, 8(sp)",
     "mv a0, sp",
     "call {handler}",
     "csrr t0, sstatus",
     "andi t0, t0, {spp}",
-    "bnez t0, 2f",
+    "bnez t0, 1f",
     "addi t0, sp, {frame_size}",
     "csrw sscratch, t0",
-    "2:",
+    "1:",
     for_each_register!(r"ld x\n, (\n-1)*8(sp)"),
     "ld sp, 8(sp)",
     "sret",
@@ -73,13 +71,14 @@ impl TrapFrame {
 }
 
 /// Drops to U-mode at `entry` with the stack pointer at `stack_top` and every other register
-/// zeroed. The current stack becomes the stack of every later trap.
+/// zeroed. The current stack becomes the stack of every later trap from U-mode.
 ///
 /// # Safety
 ///
-/// `trap::init` must have run and `sstatus.SIE` must be clear: an interrupt taken in S-mode
-/// once `sscratch` is set would be handled as if it came from U-mode. `entry` must be user
-/// code and `stack_top` the top of a user stack, both mapped in the active address space.
+/// `trap::init` must have run and `sstatus.SIE` must be clear: a trap taken in S-mode before
+/// the `sret` would overwrite `sepc` and `sstatus.SPP`, and leave `sscratch` pointing at the
+/// trap stack. `entry` must be user code and `stack_top` the top of a user stack, both mapped
+/// in the active address space.
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter_user(entry: usize, stack_top: usize) -> ! {
     naked_asm!(
@@ -97,10 +96,12 @@ pub unsafe extern "C" fn enter_user(entry: usize, stack_top: usize) -> ! {
 }
 
 pub fn init() {
-    // SAFETY: runs in S-mode before any trap; sscratch = 0 marks the hart as in the kernel.
+    // SAFETY: runs in S-mode before any trap; `_trap_stack_top` is the top of a stack nothing
+    // else uses.
     unsafe {
         asm!(
-            "csrw sscratch, zero",
+            "la {0}, _trap_stack_top",
+            "csrw sscratch, {0}",
             "la {0}, trap_entry",
             "csrw stvec, {0}",
             out(reg) _,

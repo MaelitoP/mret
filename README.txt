@@ -14,14 +14,15 @@ The kernel prints:
 
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000
-    allocated pages at 0x80017000 and 0x80018000
-    freed 0x80017000, next allocation reuses 0x80017000
+    allocated pages at 0x8001d000 and 0x8001e000
+    freed 0x8001d000, next allocation reuses 0x8001d000
     paging on (Sv39, identity-mapped)
+    ecall from U-mode: syscall 42
     tick
     tick
     ...
 
-The page addresses depend on the size of the kernel image. After them comes one "tick" per second, from the supervisor timer interrupt. Characters typed in the console are echoed back between ticks.
+The page addresses depend on the size of the kernel image. After them come the user program's system call, then one "tick" per second, from the supervisor timer interrupt. Characters typed in the console are echoed back between ticks.
 
 Quit QEMU with Ctrl-A, then X.
 
