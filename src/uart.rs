@@ -1,9 +1,7 @@
 use core::fmt::{self, Write};
-use core::ops::Range;
 use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-const BASE: usize = 0x1000_0000;
-pub const MMIO: Range<usize> = BASE..BASE + 0x100;
 const RBR: usize = 0;
 const THR: usize = 0;
 const IER: usize = 1;
@@ -17,12 +15,16 @@ const LSR_THR_EMPTY: u8 = 1 << 5;
 const BACKSPACE: u8 = 0x08;
 const DELETE: u8 = 0x7f;
 
+/// 0 until `init`: there is no console yet, and no device is at address 0.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+
 fn reg(offset: usize) -> *mut u8 {
-    ptr::with_exposed_provenance_mut(BASE + offset)
+    ptr::with_exposed_provenance_mut(BASE.load(Ordering::Relaxed) + offset)
 }
 
 fn read(offset: usize) -> u8 {
-    // SAFETY: BASE is the NS16550A MMIO block of QEMU's virt machine, identity-mapped once paging is on.
+    // SAFETY: `init` set BASE to the NS16550A's MMIO block. Before `init` only `print` can be
+    // called, and it stops when BASE is 0.
     unsafe { reg(offset).read_volatile() }
 }
 
@@ -31,7 +33,14 @@ fn write(offset: usize, value: u8) {
     unsafe { reg(offset).write_volatile(value) }
 }
 
-pub fn init() {
+/// Until this runs, `print` drops its output.
+///
+/// # Safety
+///
+/// `base` must be the address of the NS16550A's MMIO block, and the block must be identity-mapped
+/// once paging is on.
+pub unsafe fn init(base: usize) {
+    BASE.store(base, Ordering::Relaxed);
     // QEMU ignores the baud divisor; real hardware also needs DLL/DLM set.
     write(LCR, 0b11);
     write(FCR, 1);
@@ -80,7 +89,9 @@ impl Write for Uart {
 }
 
 pub fn print(args: fmt::Arguments) {
-    let _ = Uart.write_fmt(args);
+    if BASE.load(Ordering::Relaxed) != 0 {
+        let _ = Uart.write_fmt(args);
+    }
 }
 
 macro_rules! println {

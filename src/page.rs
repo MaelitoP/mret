@@ -4,15 +4,9 @@ use core::ptr::{self, NonNull};
 use crate::lock::InterruptLock;
 
 pub const PAGE_SIZE: usize = 4096;
-const FDT_MAGIC: u32 = 0xd00d_feed;
 
 unsafe extern "C" {
     static _free_ram_start: [u8; 0];
-    static _ram_end: [u8; 0];
-}
-
-fn free_ram() -> Range<usize> {
-    (&raw const _free_ram_start).addr()..(&raw const _ram_end).addr()
 }
 
 struct FreePage {
@@ -21,6 +15,7 @@ struct FreePage {
 
 pub struct Allocator {
     head: Option<NonNull<FreePage>>,
+    free_ram: Range<usize>,
 }
 
 // SAFETY: the allocator exclusively owns the pages on its list, and nothing ties them to a hart.
@@ -31,26 +26,29 @@ pub static ALLOCATOR: InterruptLock<Allocator> = InterruptLock::new(Allocator::e
 
 impl Allocator {
     const fn empty() -> Self {
-        Self { head: None }
+        Self {
+            head: None,
+            free_ram: 0..0,
+        }
     }
 
+    /// Takes every page between the kernel image and `ram_end`, except the ones that overlap
+    /// `reserved`.
+    ///
     /// # Safety
     ///
-    /// Must be called at most once, and `dtb` must be the address of the device tree blob. The
-    /// range `_free_ram_start.._ram_end` must be RAM that nothing else uses, apart from that blob,
-    /// and it must stay accessible at its physical address (paging off, or identity-mapped) for as
-    /// long as the allocator is used.
-    ///
-    /// # Panics
-    ///
-    /// If there is no device tree at `dtb`.
-    pub unsafe fn new(dtb: usize) -> Self {
-        // SAFETY: the caller guarantees `dtb` points to a device tree blob.
-        let reserved = unsafe { device_tree_pages(dtb) };
-        let mut allocator = Self::empty();
+    /// Must be called at most once. The range `_free_ram_start..ram_end` must be RAM that nothing
+    /// else uses, apart from `reserved`, and it must stay accessible at its physical address
+    /// (paging off, or identity-mapped) for as long as the allocator is used.
+    pub unsafe fn new(ram_end: usize, reserved: Range<usize>) -> Self {
+        let start = (&raw const _free_ram_start).addr();
+        let mut allocator = Self {
+            head: None,
+            free_ram: start..ram_end - ram_end % PAGE_SIZE,
+        };
         // Pushed from the top down, so pages are handed out in ascending order.
-        for addr in free_ram().step_by(PAGE_SIZE).rev() {
-            if reserved.contains(&addr) {
+        for addr in allocator.free_ram.clone().step_by(PAGE_SIZE).rev() {
+            if addr < reserved.end && reserved.start < addr + PAGE_SIZE {
                 continue;
             }
             let page = NonNull::new(ptr::with_exposed_provenance_mut(addr))
@@ -84,7 +82,7 @@ impl Allocator {
     pub unsafe fn free(&mut self, page: NonNull<u8>) {
         let addr = page.addr().get();
         assert!(
-            addr.is_multiple_of(PAGE_SIZE) && free_ram().contains(&addr),
+            addr.is_multiple_of(PAGE_SIZE) && self.free_ram.contains(&addr),
             "free of invalid page {addr:#x}"
         );
         let page = page.cast::<FreePage>();
@@ -92,26 +90,4 @@ impl Allocator {
         unsafe { page.write(FreePage { next: self.head }) };
         self.head = Some(page);
     }
-}
-
-/// # Safety
-///
-/// `dtb` must be the address of a device tree blob.
-unsafe fn device_tree_pages(dtb: usize) -> Range<usize> {
-    let header = ptr::with_exposed_provenance::<u32>(dtb);
-    // SAFETY: a device tree blob is 8-byte aligned and starts with big-endian `magic` and
-    // `totalsize` words.
-    let (magic, total_size) = unsafe {
-        (
-            u32::from_be(header.read()),
-            u32::from_be(header.add(1).read()),
-        )
-    };
-    assert!(
-        magic == FDT_MAGIC,
-        "no device tree at {dtb:#x} (magic {magic:#x})"
-    );
-    let start = dtb - dtb % PAGE_SIZE;
-    let end = (dtb + total_size as usize).next_multiple_of(PAGE_SIZE);
-    start..end
 }

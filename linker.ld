@@ -48,5 +48,4 @@ SECTIONS
     } > RAM
 
     _free_ram_start = ALIGN(4K);
-    _ram_end = ORIGIN(RAM) + LENGTH(RAM);
 }

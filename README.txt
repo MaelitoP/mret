@@ -13,7 +13,8 @@ rust-toolchain.toml pins the Rust version and installs the riscv64gc-unknown-non
 The kernel prints:
 
     mret: kernel running in S-mode on hart 0
-    device tree at 0x87e00000
+    device tree at 0x87e00000: RAM 0x80000000..0x88000000 (128 MiB), timebase 10000000 Hz
+    uart at 0x10000000, plic at 0xc000000, test device at 0x100000
     allocated pages at 0x80022000 and 0x80023000
     freed 0x80022000, next allocation reuses 0x80022000
     paging on (Sv39, identity-mapped)

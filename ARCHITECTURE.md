@@ -27,7 +27,49 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the UART and the trap vector, prints, fills the page allocator and demonstrates it, builds the kernel address space, maps the user program into it (`user::load`) and turns paging on, demonstrates the kernel heap, arms the timer, sets up the PLIC, then drops to U-mode with `trap::enter_user`. From then on the kernel only runs in the trap handler.
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space, maps the user program into it (`user::load`) and turns paging on, demonstrates the kernel heap, arms the timer, sets up the PLIC, then drops to U-mode with `trap::enter_user`. From then on the kernel only runs in the trap handler.
+
+## Device tree
+
+QEMU describes the machine in a flattened device tree, a blob it places in RAM and whose address it passes in `a1`. The kernel reads from it everything that depends on the machine: the RAM range, the timer frequency and the addresses of its three devices. What stays hardcoded is the link address of the kernel image (`ORIGIN` of `RAM` in `linker.ld`), and the UART's interrupt source and the PLIC context in `src/plic.rs`.
+
+The blob has a header of big-endian 32-bit words (magic `0xd00dfeed`, `totalsize`, the offset and size of the two blocks below, the version), then:
+
+- the structure block, a stream of tokens: `BEGIN_NODE` followed by the node's name, `PROP` followed by the value's length, the offset of the property's name in the strings block and the value, `END_NODE`, `NOP` and a final `END`. Names and values are padded to 4 bytes. All the properties of a node come before its first child;
+- the strings block, the NUL-terminated property names.
+
+`src/device_tree.rs` walks the blob in place, with no allocation:
+
+- `DeviceTree::from_addr` checks the magic, then builds one byte slice of `totalsize` bytes. It is the only unsafe code: everything after it goes through checked slice accesses in `DeviceTree::from_bytes`, so a malformed blob is an `Error`, not undefined behavior in the parser. A blob older than version 17 (what QEMU and `dtc` write), or not backward compatible with it, is refused.
+- `Nodes::next_node` returns the nodes one by one, parents first. A `Node` is a name, a depth and a position in the structure block: `Node::property` scans the node's properties for a name each time it is called.
+- `Node::reg` decodes the first entry of the node's `reg` property into an address range. The number of 32-bit cells of the address and of the size is given by the parent node's `#address-cells` and `#size-cells` (2 and 1 when the parent has none), so `Nodes` keeps the pair of every open node, in an array of 16 levels (QEMU virt nests 5). One or two cells are supported.
+- Three lookups, one pass over the tree each, built on `find`: `mmio(compatible)` returns the `reg` of the first node whose `compatible` list holds the string, `memory` the `reg` of the node with `device_type = "memory"`, and `timebase_frequency` the `timebase-frequency` of `/cpus`, which must not be 0.
+
+The walk is a loop over an explicit array, not a recursion: it runs before paging is on, when a kernel stack overflow is silent.
+
+`probe` in `src/main.rs` calls the lookups and returns a `Platform`, a plain struct that `kmain` keeps on its stack:
+
+| Field | Node on QEMU virt | Found by | Used by |
+|-------|-------------------|----------|---------|
+| `uart` | `/soc/serial@10000000` | `compatible` holds `ns16550a` | `uart::init`, the identity mapping |
+| `test_device` | `/soc/test@100000` | `compatible` holds `sifive,test0` | `test_device::init`, the identity mapping |
+| `ram` | `/memory@80000000` | `device_type` is `memory` | `page::Allocator::new`, the identity mapping |
+| `timebase_frequency` | `/cpus` | name and depth | `timer::init` |
+| `plic` | `/soc/interrupt-controller@c000000` | `compatible` holds `riscv,plic0` | `plic::init`, the identity mapping |
+| `device_tree` | | `dtb` and the header's `totalsize` | `page::Allocator::new`, which skips it |
+
+The order matters. Until `uart::init` runs there is no console: `uart::print` drops its output, and until `test_device::init` runs `test_device::power_off` writes nothing. So `probe` looks the UART up first and sets it up at once, then the test device, then the rest. An error before the UART is found (bad header, no `ns16550a` node) panics silently. A missing test device is printed, but nothing can power QEMU off. An error in a later lookup is printed and, under `boot-test`, powers QEMU off.
+
+The parser cannot check that the tree describes the machine it runs on: a well-formed tree with a wrong `reg` makes a driver write to that address. That is why `uart::init`, `plic::init` and `test_device::init` are unsafe, and why `probe` requires a tree that describes this machine.
+
+The trap handler cannot reach `kmain`'s stack, and the panic handler must not take a lock, so each driver keeps the one value it needs in an atomic of its own, written once by its `init`: the base address in `uart`, `plic` and `test_device`, the frequency in `timer`.
+
+Not handled, because QEMU virt does not need it:
+
+- `ranges`: a child's `reg` is taken as a physical address. That is right under a bus whose `ranges` is empty, as `/soc` is.
+- Several memory nodes, or several entries in one `reg`: only the first entry of the first memory node is used.
+- The memory reservation block and `/reserved-memory`: the first is empty and the second absent. The only reserved range is the blob itself.
+- Interrupt numbers and PLIC contexts (`interrupts`, `interrupts-extended`), still constants in `src/plic.rs`.
 
 ## Traps
 
@@ -84,17 +126,17 @@ In U-mode the hart takes supervisor interrupts whatever `sstatus.SIE` holds, so 
 
 mret uses the Sstc extension: S-mode writes the deadline to `stimecmp`, and the hart raises the supervisor timer interrupt (`sip.STIP`) while `time >= stimecmp`. No M-mode code runs after boot. The older scheme, an M-mode handler that programs the CLINT's `mtimecmp` and forwards the interrupt to S-mode, is not needed.
 
-`time` counts at the `timebase-frequency` of QEMU virt's device tree, 10 MHz, hardcoded as `TICKS_PER_SECOND` in `src/timer.rs`.
+`time` counts at the `timebase-frequency` of the device tree, 10 MHz on QEMU virt. `timer::init` receives it and stores it in `TICKS_PER_SECOND`, where the trap handler finds it.
 
-- `timer::init` arms the first deadline and enables `sie.STIE`. It must run before `trap::enter_user`: `stimecmp` holds an arbitrary value until the first write, so the interrupt may already be pending.
+- `timer::init` then arms the first deadline and enables `sie.STIE`. It must run before `trap::enter_user`: `stimecmp` holds an arbitrary value until the first write, so the interrupt may already be pending.
 - `timer::arm` sets `stimecmp = time + TICKS_PER_SECOND`. Writing `stimecmp` also clears the pending interrupt, so the handler must re-arm before `sret` or it traps again immediately. A late tick shifts the next one instead of firing a burst to catch up.
 
 ## External interrupts
 
 Devices do not interrupt the hart directly. Their lines go to the PLIC (platform-level interrupt controller), which raises the supervisor external interrupt (`sip.SEIP`) while an enabled source is pending. On QEMU virt the UART is source 10, and hart 0 has two PLIC contexts: 0 for M-mode, 1 for S-mode. mret only uses context 1.
 
-- `uart::init` sets `IER` bit 0, so the UART asserts its line while the receive FIFO holds data.
-- `plic::init` gives source 10 priority 1 (priority 0 means "never interrupt"), enables it for context 1, sets the context's threshold to 0 and enables `sie.SEIE`.
+- `uart::init` records the UART's address and sets `IER` bit 0, so the UART asserts its line while the receive FIFO holds data.
+- `plic::init` records the PLIC's address, gives source 10 priority 1 (priority 0 means "never interrupt"), enables it for context 1, sets the context's threshold to 0 and enables `sie.SEIE`.
 - In the trap handler, `plic::claim` reads the claim register: it returns the pending source and masks it until `plic::complete` writes the same number back. A claim of 0 means nothing is pending and is ignored. Any source other than the UART panics, since no other is enabled.
 - `uart::handle_interrupt` reads bytes until the FIFO is empty and echoes each one. The line is level-triggered, so leaving a byte in the FIFO would re-raise the interrupt right after `complete`.
 
@@ -102,32 +144,34 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 
 ## Memory map
 
+The device addresses, the end of RAM and the place of the device tree come from the device tree. The values below are those of QEMU virt with its default 128 MiB.
+
 | Address | What |
 |---------|------|
 | `0x0000_1000` | QEMU reset code (ROM) |
-| `0x0010_0000` | Test device (MMIO): writing `0x5555` or `0x3333` powers QEMU off |
-| `0x0c00_0000` | PLIC (MMIO) |
-| `0x1000_0000` | NS16550A UART (MMIO) |
-| `0x8000_0000` | Start of RAM; `_start` lives here |
+| `0x0010_0000` | Test device (MMIO, 4 KiB): writing `0x5555` or `0x3333` powers QEMU off |
+| `0x0c00_0000` | PLIC (MMIO, 6 MiB) |
+| `0x1000_0000` | NS16550A UART (MMIO, 256 bytes) |
+| `0x8000_0000` | Start of RAM; `_start` lives here, the address the kernel is linked at |
 | | `.text`, `.rodata`, `.data`, `.bss`, in that order; `.rodata` and `.data` start on a page boundary |
 | | `.trap_stack`: 16 KiB, grows down from `_trap_stack_top`; traps taken from S-mode run here |
 | `_stack_guard_start` | `.stack` starts with the guard page: 4 KiB, never mapped, so once paging is on a kernel stack overflow is a store page fault |
 | `_stack_guard_end` | The kernel stack (rest of `.stack`): 64 KiB, grows down from `_stack_top` |
 | `_free_ram_start` | Free RAM, in 4 KiB pages, managed by `page::Allocator` |
-| `0x87e0_0000` | Device tree blob, placed by QEMU (passed in `a1`), inside free RAM but never allocated |
-| `0x8800_0000` | End of RAM, `_ram_end` (QEMU default 128 MiB) |
+| `0x87e0_0000` | Device tree blob, placed by QEMU 2 MiB below the end of RAM (passed in `a1`), inside free RAM but never allocated |
+| `0x8800_0000` | End of RAM, with `-m 128M` |
 
-`linker.ld` lays out the kernel image and defines `_text_start`, `_rodata_start` and `_data_start` (the bounds of the three permission zones), `_stack_guard_start` and `_stack_guard_end` (the guard page, on page boundaries), `_trap_stack_top` and `_stack_top`, `_free_ram_start` (the first page boundary after the kernel stack) and `_ram_end`.
+`linker.ld` lays out the kernel image and defines `_text_start`, `_rodata_start` and `_data_start` (the bounds of the three permission zones), `_stack_guard_start` and `_stack_guard_end` (the guard page, on page boundaries), `_trap_stack_top` and `_stack_top`, and `_free_ram_start` (the first page boundary after the kernel stack). The `LENGTH` of its `RAM` region only bounds the size of the image at link time: the kernel learns where RAM ends from the device tree. `kmain` panics if the image is not inside the RAM the device tree describes.
 
 ## Physical memory
 
-`page::Allocator` (`src/page.rs`) hands out the RAM between `_free_ram_start` and `_ram_end` one 4 KiB page at a time. It is a free list threaded through the free pages themselves: the first word of each free page holds the address of the next one, and the allocator only stores the head. It needs no memory of its own, and `alloc` and `free` are O(1). It cannot allocate several contiguous pages, which is why the kernel heap refuses a request above one page.
+`page::Allocator` (`src/page.rs`) hands out the RAM between `_free_ram_start` and the end of RAM one 4 KiB page at a time. It is a free list threaded through the free pages themselves: the first word of each free page holds the address of the next one, and the allocator only stores the head and the bounds of free RAM. It needs no memory of its own, and `alloc` and `free` are O(1). It cannot allocate several contiguous pages, which is why the kernel heap refuses a request above one page.
 
-- `Allocator::new(dtb)` pushes every page of the range onto the list, from the top down so that pages come out in ascending order. It skips the pages that hold the device tree: the blob's header gives its size (`totalsize`, big-endian, after the `0xd00dfeed` magic), and a wrong magic panics.
+- `Allocator::new(ram_end, reserved)` pushes every page of the range onto the list, from the top down so that pages come out in ascending order. It skips the pages that overlap `reserved`, the device tree blob, and remembers the range for `free`.
 - `alloc` pops the head and zeroes the page. It returns `None` when RAM is exhausted.
 - `free` pushes the page back, so the next `alloc` returns the page freed last. It panics on an address that is not a page boundary inside free RAM, but does not detect a page freed twice.
 
-The allocator is a global, `page::ALLOCATOR`, behind an `InterruptLock` (see "Locking"), so `kmain` and the trap handler both reach it. A static is built at compile time and `Allocator::new` needs the device tree address, so the global starts empty (`alloc` returns `None`) and `kmain` replaces it with `Allocator::new(dtb)` through the lock. `paging` and `user` take the allocator by `&mut`, borrowed from the guard.
+The allocator is a global, `page::ALLOCATOR`, behind an `InterruptLock` (see "Locking"), so `kmain` and the trap handler both reach it. A static is built at compile time and `Allocator::new` needs the end of RAM, so the global starts empty (`alloc` returns `None`) and `kmain` replaces it with `Allocator::new` through the lock. `paging` and `user` take the allocator by `&mut`, borrowed from the guard.
 
 ## Kernel heap
 
@@ -159,7 +203,7 @@ The kernel runs with Sv39 paging on: a virtual address is 39 bits, translated by
 
 `paging::AddressSpace` (`src/paging.rs`) owns a root table. `map` walks the three levels for one page, allocating the missing intermediate tables from `page::Allocator`, and writes the leaf. It returns `OutOfMemory` when the allocator is empty, and panics on an unaligned address, an address outside the lower half of Sv39, or a page that is already mapped. `map_user` allocates a new page, maps it the same way with the `U` bit set on the leaf, and returns it. Through its user virtual address the page is for U-mode only: S-mode faults on it unless `sstatus.SUM` is set, and can never execute it. The kernel reaches the page through its identity mapping instead. Leaves are written with the `A` and `D` bits set: a hart without Svadu raises a page fault on a leaf whose `A` bit (or `D` bit, on a store) is clear, instead of setting it.
 
-`AddressSpace::kernel` builds the kernel's address space, an identity mapping (virtual address = physical address):
+`AddressSpace::kernel` builds the kernel's address space, an identity mapping (virtual address = physical address), from the linker symbols and the `Platform` read from the device tree:
 
 | Range | Permissions |
 |-------|-------------|
@@ -167,12 +211,12 @@ The kernel runs with Sv39 paging on: a virtual address is 39 bits, translated by
 | `_rodata_start.._data_start` (`.rodata`, `.eh_frame`) | read |
 | `_data_start.._stack_guard_start` (`.data`, `.bss`, trap stack) | read, write |
 | `_stack_guard_start.._stack_guard_end` (guard page) | not mapped |
-| `_stack_guard_end.._ram_end` (kernel stack, free RAM, device tree) | read, write |
-| `uart::MMIO` (one page) | read, write |
-| `plic::MMIO` (6 MiB) | read, write |
-| `test_device::MMIO` (one page) | read, write |
+| `_stack_guard_end..platform.ram.end` (kernel stack, free RAM, device tree) | read, write |
+| `platform.uart` (one page) | read, write |
+| `platform.plic` (6 MiB) | read, write |
+| `platform.test_device` (one page) | read, write |
 
-Mapping 128 MiB in 4 KiB pages takes 64 last-level tables, about 70 pages of tables in total.
+A device's range need not start or end on a page boundary: the mapping covers every page it touches. Mapping 128 MiB in 4 KiB pages takes 64 last-level tables, about 70 pages of tables in total; the count grows with the RAM size.
 
 `AddressSpace::activate` writes `satp` (mode 8 for Sv39, plus the root table's physical page number) between two `sfence.vma` (the first orders the page table writes before the switch, the second flushes the TLB), then reads `satp` back and panics if the hart ignored the write. Because the mapping is the identity, the instruction after the `csrw`, the stack, `stvec` and every pointer the kernel already holds stay valid. `kmain` activates it before any interrupt can be taken. User pages are mapped before `activate`, so no `sfence.vma` is needed for them.
 
@@ -183,20 +227,21 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | File | Role |
 |------|------|
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
-| `src/main.rs` | `kmain`, the page and heap demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
+| `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), the page and heap demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
+| `src/device_tree.rs` | Flattened device tree parser: `DeviceTree`, its `mmio` / `memory` / `timebase_frequency` lookups, `Nodes`, `Node::property` / `reg`, `Error` |
 | `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame`, `trap_handler`, cause names, `enter_user`, `disable_interrupts` |
 | `src/lock.rs` | `InterruptLock`: a value reached with interrupts masked, one holder at a time |
 | `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free`, and the global `ALLOCATOR` |
 | `src/heap.rs` | Kernel heap: the `#[global_allocator]`, size classes of blocks carved from pages of `page::ALLOCATOR` |
 | `src/paging.rs` | `AddressSpace`: Sv39 page tables, the kernel's identity mapping (`kernel`), `map_user`, `activate` (writes `satp`) |
 | `src/user.rs` | The user program and `load`, which maps its code and stack pages |
-| `src/timer.rs` | Supervisor timer: `init`, `arm` (programs `stimecmp`) |
+| `src/timer.rs` | Supervisor timer: `init` (records the frequency), `arm` (programs `stimecmp`) |
 | `src/plic.rs` | PLIC driver for hart 0's S-mode context: `init`, `claim`, `complete` |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!`, `handle_interrupt` (echoes received bytes) |
-| `src/test_device.rs` | QEMU's test device: `power_off` ends the emulation with an exit code |
+| `src/test_device.rs` | QEMU's test device: `init`, and `power_off`, which ends the emulation with an exit code |
 | `tests/boot.py` | Boot test: runs the kernel under QEMU, checks the console output and the exit code |
 | `tests/boot.expected` | Console output the boot test expects, with every hexadecimal value masked as `0x?` |
-| `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_trap_stack_top` / `_stack_guard_*` / `_stack_top` / `_free_ram_start` / `_ram_end` symbols |
+| `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_trap_stack_top` / `_stack_guard_*` / `_stack_top` / `_free_ram_start` symbols |
 | `build.rs` | Passes `linker.ld` to the linker |
 | `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, the components (`clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustfmt`) |
@@ -210,7 +255,7 @@ Any access outside these ranges, or against their permissions, raises a page fau
 
 `python3 tests/boot.py` boots the debug build in QEMU and fails unless the console output and the exit code are the expected ones; `python3 tests/boot.py --release` does the same for the release build. Any argument is passed to `cargo run`. The boot test takes no trap from S-mode, so it does not exercise the trap stack or the guard page.
 
-The kernel never stops by itself, so the script builds it with the `boot-test` Cargo feature, which adds two power-offs through QEMU's test device (`src/test_device.rs`, one 32-bit register at `0x10_0000`):
+The kernel never stops by itself, so the script builds it with the `boot-test` Cargo feature, which adds two power-offs through QEMU's test device (`src/test_device.rs`, one 32-bit register at the address the device tree gives, `0x10_0000`):
 
 - the trap handler powers off with success right after printing the first `tick`. Writing `0x5555` makes QEMU exit with status 0;
 - the panic handler powers off with failure after printing the message. Writing `0x3333 | 1 << 16` makes QEMU exit with status 1.
@@ -219,7 +264,7 @@ Without the feature neither happens: `cargo run` ticks until QEMU is quit, and a
 
 The script then checks three things:
 
-- the output, compared with `tests/boot.expected` after replacing every hexadecimal value by `0x?`: the page addresses depend on the size of the kernel image, so they differ between the debug and release builds;
+- the output, compared with `tests/boot.expected` after replacing every hexadecimal value by `0x?`: the page addresses depend on the size of the kernel image, so they differ between the debug and release builds. The RAM size and the timer frequency are printed in decimal. The script runs QEMU with `-m 256M`, not the default 128 MiB, so the test fails if the kernel does not read the RAM size from the device tree;
 - the exit code, which must be 0;
 - that QEMU exits within 120 seconds, build included. After that the script kills QEMU and fails.
 
@@ -245,7 +290,10 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 ## Invariants to keep in mind
 
 - Only hart 0 runs Rust code. There is one kernel stack, one trap stack and no lock that waits (`InterruptLock` panics when it is held), so starting other harts needs both stacks per hart, a real spinlock and a lock around the UART.
-- Everything the kernel touches must be in the identity mapping built by `AddressSpace::kernel`. A new MMIO device needs its block mapped there, or its first access is a page fault.
+- Everything the kernel touches must be in the identity mapping built by `AddressSpace::kernel`. A new MMIO device needs its block in `Platform` and mapped there, or its first access is a page fault.
+- There is no console until `probe` finds the UART in the device tree: a print before that is dropped, and a panic before that halts without a message (and, under `boot-test`, without a power-off, so the boot test fails on its timeout with an empty output). Break on the panic handler with GDB to read the message.
+- The device tree blob is only read by `probe`, before paging is on, and `Platform` holds values, not references into the blob. The page allocator still never hands out the blob's pages: later steps will read the tree again (interrupt numbers, other harts, VirtIO devices).
+- A driver's base address is 0 until its `init` runs. `uart::print` and `test_device::power_off` test it, because the panic handler can run before `probe` is done. `plic` and `timer` do not: `plic::claim` and `timer::arm` only run in the trap handler, on an interrupt their own `init` enables.
 - QEMU does not stop the hart inside the write that powers it off: it records a shutdown request, and the hart may run a little longer. `test_device::power_off` never returns, and its callers run with interrupts masked (the trap handler and the panic handler), so nothing reaches the console after the write.
 - The permission zones rely on `linker.ld` starting `.rodata` and `.data` on a page boundary. A section placed between them inherits the zone it lands in.
 - Page tables are never freed and mappings never removed. Removing or changing a mapping on a live address space will need an `sfence.vma`.
@@ -264,7 +312,7 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - Nothing may allocate from the heap (`Box`, `Vec`) while holding the `page::ALLOCATOR` guard: a refill would lock `page::ALLOCATOR` a second time and panic. `kmain` runs its heap demonstration after dropping the guard for that reason.
 - The panic handler must not allocate, for the same reason it must not take an `InterruptLock`: a panic can start inside the heap, with its lock held. It formats the message straight to the UART, with no `format!` and no `String`.
 - The trap handler does not use the heap yet. It could: interrupts only land while U-mode runs, so only an exception raised inside the heap can find its lock held, and every exception but an S-mode breakpoint panics.
-- The RAM size is the `LENGTH` of `RAM` in `linker.ld`, not read from the device tree. Running QEMU with a different `-m` needs that value changed.
+- The kernel is linked at `0x8000_0000` and is not relocatable: RAM must start there, whatever its size. `-m` can change freely; a machine whose RAM starts elsewhere needs `ORIGIN` in `linker.ld` changed.
 - A fault before `trap::init` runs (`stvec = 0`), or in M-mode (`mtvec = 0`), still loops silently at address 0. Use GDB to see where it started.
 
 ## Roadmap
@@ -286,10 +334,7 @@ Done:
 - [x] Dedicated trap stack and a guard page under the kernel stack
 - [x] Interrupt-disabling lock, so the trap handler can reach the page allocator
 - [x] Kernel heap: `GlobalAlloc` on top of `page::Allocator`, which brings in the `alloc` crate (`Box`, `Vec`)
-
-A. Kernel foundations:
-
-- [ ] Device tree parsing: RAM size, timer frequency, MMIO addresses
+- [x] Device tree parsing: RAM size, timer frequency, MMIO addresses
 
 B. Processes (Marz 6–8):
 

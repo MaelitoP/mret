@@ -1,10 +1,8 @@
 use core::arch::asm;
 use core::num::NonZeroU32;
-use core::ops::Range;
 use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-const BASE: usize = 0x0c00_0000;
-pub const MMIO: Range<usize> = BASE..BASE + 0x60_0000;
 // QEMU virt gives hart 0 two PLIC contexts: 0 is M-mode, 1 is S-mode.
 const CONTEXT: usize = 1;
 const PRIORITY_BASE: usize = 0;
@@ -15,12 +13,15 @@ const SIE_SEIE: usize = 1 << 9;
 
 pub const UART_IRQ: u32 = 10;
 
+static BASE: AtomicUsize = AtomicUsize::new(0);
+
 fn reg(offset: usize) -> *mut u32 {
-    ptr::with_exposed_provenance_mut(BASE + offset)
+    ptr::with_exposed_provenance_mut(BASE.load(Ordering::Relaxed) + offset)
 }
 
 fn read(offset: usize) -> u32 {
-    // SAFETY: BASE is the PLIC MMIO block of QEMU's virt machine, identity-mapped once paging is on.
+    // SAFETY: `init` set BASE to the PLIC's MMIO block, identity-mapped once paging is on, and
+    // nothing reaches the PLIC before `init`.
     unsafe { reg(offset).read_volatile() }
 }
 
@@ -29,7 +30,11 @@ fn write(offset: usize, value: u32) {
     unsafe { reg(offset).write_volatile(value) }
 }
 
-pub fn init() {
+/// # Safety
+///
+/// `base` must be the address of the PLIC's MMIO block, and the block must be identity-mapped.
+pub unsafe fn init(base: usize) {
+    BASE.store(base, Ordering::Relaxed);
     // A source only interrupts if its priority is above the threshold; priority 0 means never.
     write(PRIORITY_BASE + 4 * UART_IRQ as usize, 1);
     write(ENABLE, 1 << UART_IRQ);

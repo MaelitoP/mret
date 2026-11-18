@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod boot;
+mod device_tree;
 mod heap;
 mod lock;
 mod page;
@@ -18,22 +19,86 @@ mod user;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::ops::Range;
 use core::panic::PanicInfo;
+use device_tree::DeviceTree;
 use uart::println;
 
+const MIB: usize = 1 << 20;
+
+unsafe extern "C" {
+    static _text_start: [u8; 0];
+    static _free_ram_start: [u8; 0];
+}
+
+/// What the device tree says about the machine.
+struct Platform {
+    ram: Range<usize>,
+    timebase_frequency: usize,
+    uart: Range<usize>,
+    plic: Range<usize>,
+    test_device: Range<usize>,
+    device_tree: Range<usize>,
+}
+
+/// Reads the device tree, and sets up the UART and the test device as soon as it finds them: an
+/// error before the UART is found has nowhere to be printed.
+///
+/// # Safety
+///
+/// `dtb` must be the address of a device tree blob that describes this machine, and nothing may
+/// write to the blob during the call.
+unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
+    // SAFETY: the caller guarantees the blob.
+    let tree = unsafe { DeviceTree::from_addr(dtb) }?;
+    let uart = tree.mmio("ns16550a")?;
+    // SAFETY: the tree describes this machine, and `AddressSpace::kernel` maps `Platform::uart`.
+    unsafe { uart::init(uart.start) };
+    let test_device = tree.mmio("sifive,test0")?;
+    // SAFETY: as for the UART, with `Platform::test_device`.
+    unsafe { test_device::init(test_device.start) };
+    Ok(Platform {
+        ram: tree.memory()?,
+        timebase_frequency: tree.timebase_frequency()?,
+        uart,
+        plic: tree.mmio("riscv,plic0")?,
+        test_device,
+        device_tree: dtb..dtb + tree.size(),
+    })
+}
+
 extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
-    uart::init();
     trap::init();
+    // SAFETY: QEMU's reset code passes the address of the device tree it built for this machine,
+    // and only this hart runs.
+    let platform =
+        unsafe { probe(dtb) }.unwrap_or_else(|error| panic!("device tree at {dtb:#x}: {error}"));
     println!("mret: kernel running in S-mode on hart {hart_id}");
-    println!("device tree at {dtb:#x}");
+    let ram = &platform.ram;
+    println!(
+        "device tree at {dtb:#x}: RAM {:#x}..{:#x} ({} MiB), timebase {} Hz",
+        ram.start,
+        ram.end,
+        (ram.end - ram.start) / MIB,
+        platform.timebase_frequency
+    );
+    println!(
+        "uart at {:#x}, plic at {:#x}, test device at {:#x}",
+        platform.uart.start, platform.plic.start, platform.test_device.start
+    );
+    assert!(
+        ram.start <= (&raw const _text_start).addr()
+            && (&raw const _free_ram_start).addr() <= ram.end,
+        "the kernel image is outside RAM"
+    );
     let mut pages = page::ALLOCATOR.lock();
-    // SAFETY: called once, paging is off, nothing else uses free RAM, and QEMU's reset code passes
-    // the device tree address. The address space activated below identity-maps free RAM, so it
-    // stays reachable for as long as `ALLOCATOR` is used.
-    *pages = unsafe { page::Allocator::new(dtb) };
+    // SAFETY: called once, paging is off, the device tree says RAM ends at `ram.end`, and nothing
+    // but the device tree blob uses it above the kernel image. The address space activated below
+    // identity-maps free RAM, so it stays reachable for as long as `ALLOCATOR` is used.
+    *pages = unsafe { page::Allocator::new(ram.end, platform.device_tree.clone()) };
     demonstrate_pages(&mut pages);
-    let mut space =
-        paging::AddressSpace::kernel(&mut pages).expect("free RAM holds the page tables");
+    let mut space = paging::AddressSpace::kernel(&mut pages, &platform)
+        .expect("free RAM holds the page tables");
     user::load(&mut space, &mut pages).expect("free RAM holds the user program");
     // SAFETY: `space` identity-maps the kernel image, all of RAM except the guard page under the
     // kernel stack, and the UART, PLIC and test device blocks, which is everything the kernel
@@ -43,8 +108,9 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     drop(pages);
     println!("paging on (Sv39, identity-mapped)");
     demonstrate_heap();
-    timer::init();
-    plic::init();
+    timer::init(platform.timebase_frequency);
+    // SAFETY: the device tree describes this machine, and `space` maps `platform.plic`.
+    unsafe { plic::init(platform.plic.start) };
     // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, and `user::load` mapped the entry
     // point and the stack in the active address space.
     unsafe { trap::enter_user(user::ENTRY, user::STACK_TOP) }

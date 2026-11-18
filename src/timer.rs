@@ -1,10 +1,12 @@
 use core::arch::asm;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-// QEMU virt's timebase-frequency, from its device tree.
-const TICKS_PER_SECOND: usize = 10_000_000;
 const SIE_STIE: usize = 1 << 5;
 
-pub fn init() {
+static TICKS_PER_SECOND: AtomicUsize = AtomicUsize::new(0);
+
+pub fn init(ticks_per_second: usize) {
+    TICKS_PER_SECOND.store(ticks_per_second, Ordering::Relaxed);
     arm();
     // SAFETY: kmain installs stvec before calling this, and trap_handler handles the timer interrupt.
     unsafe { asm!("csrs sie, {}", in(reg) SIE_STIE) };
@@ -12,9 +14,10 @@ pub fn init() {
 
 // Writing stimecmp also clears the pending supervisor timer interrupt.
 pub fn arm() {
+    let ticks_per_second = TICKS_PER_SECOND.load(Ordering::Relaxed);
     let now: usize;
     unsafe {
         asm!("rdtime {}", out(reg) now);
-        asm!("csrw stimecmp, {}", in(reg) now + TICKS_PER_SECOND);
+        asm!("csrw stimecmp, {}", in(reg) now + ticks_per_second);
     }
 }

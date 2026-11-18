@@ -18,7 +18,8 @@ EXPECTED = ROOT / "tests" / "boot.expected"
 def main():
     command = ["cargo", "run", "--features", "boot-test", *sys.argv[1:]]
     # -icount ties guest time to executed instructions, so the first tick cannot overtake the ecall.
-    command += ["--", "-icount", "shift=10"]
+    # -m is not QEMU's default 128M, so the kernel must read the RAM size from the device tree.
+    command += ["--", "-icount", "shift=10", "-m", "256M"]
     process = subprocess.Popen(
         command,
         cwd=ROOT,
