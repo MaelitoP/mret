@@ -7,11 +7,17 @@ use crate::page::{self, PAGE_SIZE};
 
 const LEVELS: usize = 3;
 const INDEX_BITS: usize = 9;
+const ENTRIES_PER_TABLE: usize = 1 << INDEX_BITS;
 const PAGE_SHIFT: usize = PAGE_SIZE.trailing_zeros() as usize;
 const PTE_PPN_SHIFT: usize = 10;
 // Sv39 virtual addresses are 39 bits, sign-extended: the lower half stops at bit 38.
 const LOWER_HALF_END: usize = 1 << 38;
 const SATP_MODE_SV39: usize = 8 << 60;
+// User pages live under this root entry and kernel mappings never do, so a process shares the
+// kernel's tables without ever writing them.
+const USER_ROOT_INDEX: usize = 1;
+/// The first user virtual address: the user range is the gigabyte that starts here.
+pub const USER_START: usize = USER_ROOT_INDEX << (PAGE_SHIFT + INDEX_BITS * (LEVELS - 1));
 
 const PTE_VALID: usize = 1 << 0;
 const PTE_READ: usize = 1 << 1;
@@ -46,7 +52,7 @@ impl Permissions {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Privilege {
     Supervisor,
     User,
@@ -95,13 +101,20 @@ impl Entry {
 }
 
 fn index(vaddr: usize, level: usize) -> usize {
-    (vaddr >> (PAGE_SHIFT + INDEX_BITS * level)) & ((1 << INDEX_BITS) - 1)
+    (vaddr >> (PAGE_SHIFT + INDEX_BITS * level)) & (ENTRIES_PER_TABLE - 1)
 }
 
 /// A tree of Sv39 page tables. Its tables come from `page::Allocator` and are never freed.
 pub struct AddressSpace {
     root: NonNull<Entry>,
 }
+
+// SAFETY: once `AddressSpace::kernel` has returned, a space only writes its own root and the
+// tables under `USER_ROOT_INDEX`: `map` asserts that for user mappings, and `process` asserts
+// that a new root starts with that entry empty, so those tables belong to one space. The
+// shared kernel tables are never written again, and their leaves have A and D set, so the
+// hart does not write them either.
+unsafe impl Send for AddressSpace {}
 
 impl AddressSpace {
     /// Identity-maps the kernel image (text read/execute, rodata read-only, the rest read/write),
@@ -129,6 +142,25 @@ impl AddressSpace {
         Ok(space)
     }
 
+    /// Builds the address space of a process from `kernel`, the kernel's address space: the root
+    /// is new, the tables below it are shared, and no user page is mapped yet.
+    ///
+    /// # Panics
+    ///
+    /// If `kernel` maps anything in the user range.
+    pub fn process(kernel: &Self, pages: &mut page::Allocator) -> Result<Self, OutOfMemory> {
+        // SAFETY: the kernel's root is a whole page of initialized entries.
+        let user_entry = unsafe { kernel.root.add(USER_ROOT_INDEX).read() };
+        assert!(
+            !user_entry.is_valid(),
+            "the kernel's address space maps user pages"
+        );
+        let root = pages.alloc().ok_or(OutOfMemory)?.cast();
+        // SAFETY: both roots are whole pages, and `root` is a new page.
+        unsafe { root.copy_from_nonoverlapping(kernel.root, ENTRIES_PER_TABLE) };
+        Ok(Self { root })
+    }
+
     fn identity_map(
         &mut self,
         pages: &mut page::Allocator,
@@ -147,8 +179,8 @@ impl AddressSpace {
     ///
     /// # Panics
     ///
-    /// If `vaddr` is not a page boundary, if it is outside the lower half of the Sv39 address
-    /// space, or if it is already mapped.
+    /// If `vaddr` is not a page boundary, if it is outside the user range (the gigabyte from
+    /// `USER_START`), or if it is already mapped.
     pub fn map_user(
         &mut self,
         pages: &mut page::Allocator,
@@ -164,7 +196,8 @@ impl AddressSpace {
     /// # Panics
     ///
     /// If either address is not a page boundary, if `vaddr` is outside the lower half of the
-    /// Sv39 address space, or if `vaddr` is already mapped.
+    /// Sv39 address space, if `vaddr` is in the user range for a kernel mapping or outside it for
+    /// a user one, or if `vaddr` is already mapped.
     fn map(
         &mut self,
         pages: &mut page::Allocator,
@@ -178,6 +211,10 @@ impl AddressSpace {
                 && paddr.is_multiple_of(PAGE_SIZE)
                 && vaddr < LOWER_HALF_END,
             "invalid mapping {vaddr:#x} -> {paddr:#x}"
+        );
+        assert!(
+            (index(vaddr, LEVELS - 1) == USER_ROOT_INDEX) == (privilege == Privilege::User),
+            "{vaddr:#x} is on the wrong side of the user range"
         );
         let mut table = self.root.as_ptr();
         for level in (1..LEVELS).rev() {
@@ -206,7 +243,7 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Turns paging on with this address space.
+    /// Points `satp` at this address space, which turns paging on if it was off.
     ///
     /// # Safety
     ///
@@ -218,7 +255,7 @@ impl AddressSpace {
     ///
     /// If the hart does not support Sv39: `satp` then ignores the write.
     pub unsafe fn activate(&self) {
-        let satp = SATP_MODE_SV39 | self.root.addr().get() >> PAGE_SHIFT;
+        let satp = self.satp();
         let active: usize;
         // SAFETY: the caller guarantees the next instruction and the stack stay mapped.
         unsafe {
@@ -234,5 +271,10 @@ impl AddressSpace {
             );
         }
         assert_eq!(active, satp, "satp did not switch to Sv39");
+    }
+
+    /// The value `activate` writes to `satp`.
+    pub fn satp(&self) -> usize {
+        SATP_MODE_SV39 | self.root.addr().get() >> PAGE_SHIFT
     }
 }

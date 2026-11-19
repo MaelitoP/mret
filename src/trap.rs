@@ -3,6 +3,7 @@ use core::ptr;
 
 use crate::page;
 use crate::plic;
+use crate::process;
 use crate::test_device::{self, ExitCode};
 use crate::timer;
 use crate::uart::{self, println};
@@ -144,6 +145,14 @@ extern "C" fn trap_handler(frame: &TrapFrame) {
         }
         USER_ENVIRONMENT_CALL => {
             println!("ecall from U-mode: syscall {}", frame.a7());
+            let satp = csr_read!("satp");
+            assert!(
+                process::CURRENT
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|process| process.satp() == satp),
+                "ecall outside the current process's address space"
+            );
             let mut pages = page::ALLOCATOR.lock();
             let page = pages.alloc().expect("free RAM is not empty");
             // SAFETY: `page` comes from `alloc` and is not used again.

@@ -4,6 +4,7 @@ uart at 0x?, plic at 0x?, test device at 0x?
 allocated pages at 0x? and 0x?
 freed 0x?, next allocation reuses 0x?
 paging on (Sv39, identity-mapped)
+created process: satp 0x?, entry 0x?, stack top 0x?
 boxed 42 at 0x?
 freed the box, next box reuses 0x?
 vector of 100 squares at 0x?, sum 328350

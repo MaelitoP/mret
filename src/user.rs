@@ -2,9 +2,9 @@ use core::arch::global_asm;
 use core::ptr;
 
 use crate::page::{self, PAGE_SIZE};
-use crate::paging::{AddressSpace, OutOfMemory, Permissions};
+use crate::paging::{self, AddressSpace, OutOfMemory, Permissions};
 
-pub const ENTRY: usize = 0x4000_0000;
+pub const ENTRY: usize = paging::USER_START;
 const STACK_BOTTOM: usize = ENTRY + PAGE_SIZE;
 pub const STACK_TOP: usize = STACK_BOTTOM + PAGE_SIZE;
 

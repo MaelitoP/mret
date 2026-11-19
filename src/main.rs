@@ -10,6 +10,7 @@ mod lock;
 mod page;
 mod paging;
 mod plic;
+mod process;
 mod test_device;
 mod timer;
 mod trap;
@@ -93,27 +94,30 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     );
     let mut pages = page::ALLOCATOR.lock();
     // SAFETY: called once, paging is off, the device tree says RAM ends at `ram.end`, and nothing
-    // but the device tree blob uses it above the kernel image. The address space activated below
-    // identity-maps free RAM, so it stays reachable for as long as `ALLOCATOR` is used.
+    // but the device tree blob uses it above the kernel image. The kernel's address space
+    // activated below, and every process's space that shares its tables, identity-map free RAM, so
+    // it stays reachable for as long as `ALLOCATOR` is used.
     *pages = unsafe { page::Allocator::new(ram.end, platform.device_tree.clone()) };
     demonstrate_pages(&mut pages);
-    let mut space = paging::AddressSpace::kernel(&mut pages, &platform)
+    let kernel_space = paging::AddressSpace::kernel(&mut pages, &platform)
         .expect("free RAM holds the page tables");
-    user::load(&mut space, &mut pages).expect("free RAM holds the user program");
-    // SAFETY: `space` identity-maps the kernel image, all of RAM except the guard page under the
-    // kernel stack, and the UART, PLIC and test device blocks, which is everything the kernel
-    // touches.
-    unsafe { space.activate() };
-    // `enter_user` never returns: a guard still alive there would keep the lock held forever.
+    // SAFETY: `kernel_space` identity-maps the kernel image, all of RAM except the guard page
+    // under the kernel stack, and the UART, PLIC and test device blocks, which is everything the
+    // kernel touches.
+    unsafe { kernel_space.activate() };
+    let process =
+        process::Process::new(&kernel_space, &mut pages).expect("free RAM holds the process");
+    // `Process::run` never returns: a guard still alive there would keep the lock held forever.
     drop(pages);
     println!("paging on (Sv39, identity-mapped)");
+    println!("created process: {process}");
     demonstrate_heap();
     timer::init(platform.timebase_frequency);
-    // SAFETY: the device tree describes this machine, and `space` maps `platform.plic`.
+    // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
     unsafe { plic::init(platform.plic.start) };
-    // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, and `user::load` mapped the entry
-    // point and the stack in the active address space.
-    unsafe { trap::enter_user(user::ENTRY, user::STACK_TOP) }
+    // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, and `process` was built from the
+    // active address space.
+    unsafe { process.run() }
 }
 
 fn demonstrate_pages(pages: &mut page::Allocator) {
