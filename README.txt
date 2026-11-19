@@ -15,21 +15,27 @@ The kernel prints:
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000: RAM 0x80000000..0x88000000 (128 MiB), timebase 10000000 Hz
     uart at 0x10000000, plic at 0xc000000, test device at 0x100000
-    allocated pages at 0x80027000 and 0x80028000
-    freed 0x80027000, next allocation reuses 0x80027000
+    allocated pages at 0x80028000 and 0x80029000
+    freed 0x80028000, next allocation reuses 0x80028000
     paging on (Sv39, identity-mapped)
-    created process: satp 0x800000000008006f, entry 0x40000000, stack top 0x40002000
-    boxed 42 at 0x80074000
-    freed the box, next box reuses 0x80074000
-    vector of 100 squares at 0x8007a000, sum 328350
+    created process 0: satp 0x8000000000080070, entry 0x40000000, stack top 0x40002000
+    created process 1: satp 0x8000000000080075, entry 0x40000000, stack top 0x40002000
+    boxed 42 at 0x8007b000
+    freed the box, next box reuses 0x8007b000
+    vector of 100 squares at 0x80081000, sum 328350
     a request above one page fails
-    ecall from U-mode: syscall 42
-    trap handler allocated and freed page 0x8007c000
+    ecall from process 0: syscall 42, a0 = 1
+    ecall from process 0: syscall 42, a0 = 2
     tick
+    ecall from process 1: syscall 43, a0 = 1
+    ecall from process 1: syscall 43, a0 = 2
+    tick
+    ecall from process 0: syscall 42, a0 = 3
+    ecall from process 0: syscall 42, a0 = 4
     tick
     ...
 
-The page and heap addresses, and the root table in satp, depend on the size of the kernel image. After them come the user program's system call, then one "tick" per second, from the supervisor timer interrupt. Characters typed in the console are echoed back between ticks.
+The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. After them come the system calls of two processes that run the same user program, each in its own address space. A process makes a system call when it starts or resumes, then every 0.75 second while it runs, and passes a count in a0. Every second the supervisor timer interrupt prints "tick" and the kernel switches to the other process, which carries on from the count it had reached. Characters typed in the console are echoed back between ticks.
 
 Quit QEMU with Ctrl-A, then X.
 

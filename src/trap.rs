@@ -1,9 +1,10 @@
 use core::arch::{asm, global_asm, naked_asm};
+use core::mem::offset_of;
 use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::page;
 use crate::plic;
-use crate::process;
+use crate::scheduler;
 use crate::test_device::{self, ExitCode};
 use crate::timer;
 use crate::uart::{self, println};
@@ -17,6 +18,18 @@ const SSTATUS_SIE: usize = 1 << 1;
 const SSTATUS_SPP: usize = 1 << 8;
 // The stack pointer stays 16-byte aligned.
 const FRAME_SIZE: usize = size_of::<TrapFrame>().next_multiple_of(16);
+const SEPC_OFFSET: usize = offset_of!(TrapFrame, sepc);
+const SP: usize = 2;
+const A0: usize = 10;
+const A1: usize = 11;
+const A7: usize = 17;
+// Two turns for each process: each one is seen resuming once.
+const BOOT_TEST_TICKS: usize = 2 * crate::USER_SYSCALLS.len();
+
+static TICKS: AtomicUsize = AtomicUsize::new(0);
+
+// `trap_entry` and `enter_user` address x`n` at `(n - 1) * 8` from the start of the frame.
+const _: () = assert!(offset_of!(TrapFrame, registers) == 0);
 
 // Repeats `$instruction` for x1 to x31 except sp (x2), with `\n` replaced by the register number.
 macro_rules! for_each_register {
@@ -35,6 +48,7 @@ global_asm!(
     ".text",
     ".balign 4",
     ".global trap_entry",
+    ".global trap_return",
     "trap_entry:",
     // sscratch holds the stack pointer this trap starts on.
     "csrrw sp, sscratch, sp",
@@ -43,56 +57,78 @@ global_asm!(
     "la t1, _trap_stack_top",
     "csrrw t0, sscratch, t1",
     "sd t0, 8(sp)",
+    "csrr t0, sepc",
+    "sd t0, {sepc}(sp)",
     "mv a0, sp",
     "call {handler}",
     "csrr t0, sstatus",
     "andi t0, t0, {spp}",
-    "bnez t0, 1f",
+    "bnez t0, trap_return",
     "addi t0, sp, {frame_size}",
     "csrw sscratch, t0",
-    "1:",
+    "trap_return:",
+    "ld t0, {sepc}(sp)",
+    "csrw sepc, t0",
     for_each_register!(r"ld x\n, (\n-1)*8(sp)"),
     "ld sp, 8(sp)",
     "sret",
     frame_size = const FRAME_SIZE,
+    sepc = const SEPC_OFFSET,
     spp = const SSTATUS_SPP,
     handler = sym trap_handler,
 );
 
-/// The registers x1 to x31 of the interrupted code, x`n` at index `n - 1`, as `trap_entry`
-/// pushes them.
+/// The state of the interrupted code: the registers x1 to x31, x`n` at index `n - 1`, and the
+/// address of the next instruction. `trap_entry` pushes one on every trap and restores from it.
 #[repr(C)]
-struct TrapFrame {
+#[derive(Clone, Copy)]
+pub struct TrapFrame {
     registers: [usize; 31],
+    sepc: usize,
 }
 
 impl TrapFrame {
+    /// The frame of a program that has not run yet: it starts at `entry` with the stack pointer
+    /// at `stack_top`, `arguments` in `a0` and `a1`, and every other register zeroed.
+    pub fn at_entry(entry: usize, stack_top: usize, arguments: [usize; 2]) -> Self {
+        let mut frame = Self {
+            registers: [0; 31],
+            sepc: entry,
+        };
+        frame.registers[SP - 1] = stack_top;
+        frame.registers[A0 - 1] = arguments[0];
+        frame.registers[A1 - 1] = arguments[1];
+        frame
+    }
+
+    fn a0(&self) -> usize {
+        self.registers[A0 - 1]
+    }
+
     fn a7(&self) -> usize {
-        self.registers[16]
+        self.registers[A7 - 1]
     }
 }
 
-/// Drops to U-mode at `entry` with the stack pointer at `stack_top` and every other register
-/// zeroed. The current stack becomes the stack of every later trap from U-mode.
+/// Drops to U-mode with the registers and the program counter of `frame`. The current stack
+/// becomes the stack of every later trap from U-mode.
 ///
 /// # Safety
 ///
 /// `trap::init` must have run and `sstatus.SIE` must be clear: a trap taken in S-mode before
 /// the `sret` would overwrite `sepc` and `sstatus.SPP`, and leave `sscratch` pointing at the
-/// trap stack. `entry` must be user code and `stack_top` the top of a user stack, both mapped
-/// in the active address space.
+/// trap stack. `frame` must hold the state of user code whose pages are mapped in the active
+/// address space.
 #[unsafe(naked)]
-pub unsafe extern "C" fn enter_user(entry: usize, stack_top: usize) -> ! {
+pub unsafe extern "C" fn enter_user(frame: &TrapFrame) -> ! {
     naked_asm!(
         "csrw sscratch, sp",
         "li t0, {spp}",
         "csrc sstatus, t0",
-        "csrw sepc, a0",
-        "mv sp, a1",
-        for_each_register!(r"li x\n, 0"),
         // Instruction fetch is not guaranteed to see the stores that wrote the user code.
         "fence.i",
-        "sret",
+        "mv sp, a0",
+        "tail trap_return",
         spp = const SSTATUS_SPP,
     )
 }
@@ -123,48 +159,51 @@ macro_rules! csr_read {
     }};
 }
 
-extern "C" fn trap_handler(frame: &TrapFrame) {
+extern "C" fn trap_handler(frame: &mut TrapFrame) {
     let scause = csr_read!("scause");
-    let sepc = csr_read!("sepc");
     let stval = csr_read!("stval");
 
     match scause {
         SUPERVISOR_TIMER_INTERRUPT => {
+            assert!(
+                csr_read!("sstatus") & SSTATUS_SPP == 0,
+                "timer interrupt taken in S-mode"
+            );
             println!("tick");
-            if cfg!(feature = "boot-test") {
+            if cfg!(feature = "boot-test")
+                && TICKS.fetch_add(1, Ordering::Relaxed) + 1 == BOOT_TEST_TICKS
+            {
                 test_device::power_off(ExitCode::Success);
             }
             timer::arm();
+            scheduler::SCHEDULER.lock().switch(frame);
         }
         SUPERVISOR_EXTERNAL_INTERRUPT => external_interrupt(),
         // The kernel cannot read a U-mode instruction to measure it.
         BREAKPOINT if csr_read!("sstatus") & SSTATUS_SPP != 0 => {
-            println!("breakpoint at {sepc:#x}");
-            let next = sepc + instruction_len(sepc);
-            unsafe { asm!("csrw sepc, {}", in(reg) next) };
+            println!("breakpoint at {:#x}", frame.sepc);
+            frame.sepc += instruction_len(frame.sepc);
         }
         USER_ENVIRONMENT_CALL => {
-            println!("ecall from U-mode: syscall {}", frame.a7());
-            let satp = csr_read!("satp");
-            assert!(
-                process::CURRENT
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|process| process.satp() == satp),
+            let scheduler = scheduler::SCHEDULER.lock();
+            println!(
+                "ecall from process {}: syscall {}, a0 = {}",
+                scheduler.current_index(),
+                frame.a7(),
+                frame.a0()
+            );
+            assert_eq!(
+                csr_read!("satp"),
+                scheduler.current().satp(),
                 "ecall outside the current process's address space"
             );
-            let mut pages = page::ALLOCATOR.lock();
-            let page = pages.alloc().expect("free RAM is not empty");
-            // SAFETY: `page` comes from `alloc` and is not used again.
-            unsafe { pages.free(page) };
-            drop(pages);
-            println!("trap handler allocated and freed page {page:p}");
             // ecall has no compressed encoding.
-            unsafe { asm!("csrw sepc, {}", in(reg) sepc + 4) };
+            frame.sepc += 4;
         }
         _ => panic!(
-            "unhandled trap: {} (scause {scause:#x}) at sepc {sepc:#x}, stval {stval:#x}",
-            describe(scause)
+            "unhandled trap: {} (scause {scause:#x}) at sepc {:#x}, stval {stval:#x}",
+            describe(scause),
+            frame.sepc
         ),
     }
 }

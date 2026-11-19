@@ -8,7 +8,7 @@ RISC-V has three privilege modes. mret uses all three:
 |------|-------|------------------------|
 | M (Machine) | 3 | `_start` in `src/boot.rs`: full hardware access, the "firmware" |
 | S (Supervisor) | 1 | `kmain`, then the trap handler: the kernel |
-| U (User) | 0 | one process (`src/process.rs`) running a hand-written program (`src/user.rs`) |
+| U (User) | 0 | two processes (`src/process.rs`) running a hand-written program (`src/user.rs`), one at a time (`src/scheduler.rs`) |
 
 QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret does the machine-mode setup itself.
 
@@ -27,7 +27,7 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space and turns paging on, creates the process (`Process::new`, see "Processes"), demonstrates the kernel heap, arms the timer, sets up the PLIC, then switches to the process's address space and drops to U-mode with `Process::run`. From then on the kernel only runs in the trap handler.
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space and turns paging on, creates two processes (`Process::new`, see "Processes") and hands them to the scheduler, demonstrates the kernel heap, arms the timer, sets up the PLIC, then switches to the first process's address space and drops to U-mode with `scheduler::run` (see "Scheduler"). From then on the kernel only runs in the trap handler.
 
 ## Device tree
 
@@ -82,9 +82,9 @@ A trap is the CPU leaving the current instruction stream: an exception (caused b
 `trap::init` points `stvec` at `trap_entry` (direct mode: one handler for every cause). `trap_entry` (`global_asm!` in `src/trap.rs`) must find a valid stack before it can save anything: a trap from U-mode arrives with the user's `sp`, and a trap from the kernel may be the kernel stack overflowing. `sscratch` solves it: it holds the stack pointer the next trap starts on, the top of the trap stack (`_trap_stack_top`) while the kernel runs and the kernel stack pointer while U-mode runs.
 
 1. `trap_entry` swaps `sp` and `sscratch`: `sp` is now the stack for this trap, with no test and no free register needed.
-2. It pushes a `TrapFrame`: the 31 integer registers `x1` to `x31`, the interrupted `sp` (read back from `sscratch`) included. All of them are saved, not only the caller-saved ones, because they belong to the user program. It writes `_trap_stack_top` to `sscratch`: the hart is now in the kernel.
-3. It calls the Rust `trap_handler` with a pointer to the frame.
-4. If `sstatus.SPP` says the trap returns to U-mode, it puts the kernel stack pointer back in `sscratch`. It restores the 31 registers, `sp` last, and runs `sret`, which returns to `sepc` in the mode held in `SPP`.
+2. It pushes a `TrapFrame`: the 31 integer registers `x1` to `x31`, the interrupted `sp` (read back from `sscratch`) included, then `sepc`. All the registers are saved, not only the caller-saved ones, because they belong to the user program. It writes `_trap_stack_top` to `sscratch`: the hart is now in the kernel.
+3. It calls the Rust `trap_handler` with a pointer to the frame, which the handler may change.
+4. If `sstatus.SPP` says the trap returns to U-mode, it puts the kernel stack pointer back in `sscratch`. It writes the frame's `sepc` back to the CSR, restores the 31 registers, `sp` last, and runs `sret`, which returns to `sepc` in the mode held in `SPP`.
 
 Which stack a trap runs on follows from the rule:
 
@@ -94,22 +94,24 @@ Which stack a trap runs on follows from the rule:
 | S-mode: `kmain`, or the handler of a U-mode trap | the trap stack, from its top |
 | S-mode, already on the trap stack | the trap stack again, from its top: the outer frame and the outer handler's stack are overwritten |
 
-A kernel stack overflow is a store page fault on the guard page (see "Memory map"), taken from S-mode: the handler runs on the trap stack and panics with the fault. Overwriting the outer frame in the last case loses nothing: the outer trap's `sepc` and `sstatus` are already gone, and every trap the handler can take panics (interrupts are masked and it never runs `ebreak`), so the outer trap is never resumed.
+A kernel stack overflow is a store page fault on the guard page (see "Memory map"), taken from S-mode: the handler runs on the trap stack and panics with the fault. Overwriting the outer frame in the last case loses nothing: the outer trap's `sstatus` is already gone, its `sepc` is only in the frame being overwritten, and every trap the handler can take panics (interrupts are masked and it never runs `ebreak`), so the outer trap is never resumed.
 
-`sepc` and `sstatus` stay in their CSRs, not in the frame: a trap taken inside the handler never returns to it. Returning would need both, so the handler must never run an `ebreak` itself.
+The frame is everything U-mode needs to resume, so the handler changes where a trap returns by writing the frame: it advances the frame's `sepc` to skip an instruction, and it replaces the whole frame to return into another process (see "Scheduler"). `sstatus` stays in its CSR, not in the frame: every process runs in U-mode with the same `sstatus`, and a trap taken inside the handler never returns to it. Returning would need the outer `sstatus`, so the handler must never run an `ebreak` itself.
 
 `trap_handler` handles:
 
-- the supervisor timer interrupt: prints `tick` and re-arms the timer. `sepc` already points at the interrupted instruction, so it is left alone. With the `boot-test` feature it powers the machine off after the first `tick` instead (see "Boot test");
+- the supervisor timer interrupt: prints `tick`, re-arms the timer and switches to the next process (`Scheduler::switch`, see "Scheduler"). It panics if the interrupt was taken in S-mode: the frame would be the kernel's, not a process's. With the `boot-test` feature it powers the machine off at the fourth `tick` instead (see "Boot test");
 - the supervisor external interrupt: claims the source from the PLIC, runs its driver (`uart::handle_interrupt`), then completes it. See "External interrupts" below;
-- breakpoints from S-mode: advances `sepc` past the `ebreak` (2 or 4 bytes, from the instruction's low bits). A breakpoint from U-mode panics, because the kernel cannot read a user page to measure the instruction;
-- environment calls from U-mode (`scause` 8): prints the system call number from the saved `a7`, panics unless `satp` holds the current process's root table (see "Processes"), allocates and frees one page through `page::ALLOCATOR` to show that the handler reaches the allocator, and advances `sepc` by 4, past the `ecall`.
+- breakpoints from S-mode: advances the frame's `sepc` past the `ebreak` (2 or 4 bytes, from the instruction's low bits). A breakpoint from U-mode panics, because the kernel cannot read a user page to measure the instruction;
+- environment calls from U-mode (`scause` 8): prints the index of the current process, the system call number from the saved `a7` and the saved `a0`, panics unless `satp` holds the current process's root table (see "Processes"), and advances the frame's `sepc` by 4, past the `ecall`.
 
 Every other cause panics with its name, `scause`, `sepc` and `stval`.
 
 ## User mode
 
-`src/user.rs` holds a three-instruction program, written in `global_asm!` and linked into the kernel's `.rodata`: it loads 42 in `a7`, runs `ecall`, then loops forever. `user::load` maps two new pages into a process's address space with `map_user` and copies the program into the first one through its physical address:
+`src/user.rs` holds one program, written in `global_asm!` and linked into the kernel's `.rodata`. Both processes run it. It enters with two arguments, the system call number to use in `a0` and a count of `time` units in `a1`. It stores the number on its stack page and keeps the count of `time` units in `s1`, with a count of its system calls in `s2`. Then it loops: it adds one to the count, runs `ecall` with its number, read back from the stack, in `a7` and the count in `a0`, and reads `time` (`rdtime`) until that many units have passed. The two registers only survive a switch to the other process because the kernel saves and restores them, and the number on the stack is only the right one if the process still runs on its own stack page: both processes use the same stack address. The program waits on `time`, not on a counted loop, so that the number of system calls between two timer interrupts does not depend on how many instructions the kernel runs, which differs between the debug and release builds (see "Boot test").
+
+`user::load` maps two new pages into a process's address space with `map_user` and copies the program into the first one through its physical address:
 
 | Virtual address | What | Permissions |
 |-----------------|------|-------------|
@@ -118,17 +120,19 @@ Every other cause panics with its name, `scause`, `sepc` and `stval`.
 
 The program runs at `user::ENTRY`, not at its link address, so it must stay position independent. The two pages only exist in the process's address space (see "Processes"): the kernel's own page tables do not map them.
 
-`trap::enter_user(entry, stack_top)` never returns. It saves the kernel stack pointer in `sscratch`, clears `sstatus.SPP`, sets `sepc` to the entry point and `sp` to the user stack, zeroes every other register so that no kernel value leaks, runs `fence.i` so that instruction fetch sees the copied program, and runs `sret`. It does not touch `satp`: `Process::run` switches to the process's address space before calling it. The stack `kmain` ran on becomes the stack of every later trap from U-mode.
+`trap::enter_user(frame)` never returns. It saves the kernel stack pointer in `sscratch`, clears `sstatus.SPP`, sets `sepc` from the frame, runs `fence.i` so that instruction fetch sees the copied program, points `sp` at the frame and jumps to `trap_return`, the end of `trap_entry`, which restores `sepc` and the 31 registers from the frame and runs `sret`. It runs once, for the first process. The frame it is given was built by `TrapFrame::at_entry`: the entry point, the top of the user stack, the two arguments, and zero in every other register, so no kernel value leaks. It does not touch `satp`: `scheduler::run` switches to the process's address space before calling it. The stack `kmain` ran on becomes the stack of every later trap from U-mode.
 
-In U-mode the hart takes supervisor interrupts whatever `sstatus.SIE` holds, so the timer and the UART keep working while the user program loops, and the kernel never sets `SIE`.
+In U-mode the hart takes supervisor interrupts whatever `sstatus.SIE` holds, so the timer and the UART keep working while the user program loops, and the kernel never sets `SIE`. U-mode may read `time` because `timer::init` sets `scounteren.TM`; the other counters stay closed to it.
 
 ## Processes
 
-A `Process` (`src/process.rs`) is a user program and the address space it runs in: an `AddressSpace`, the entry point and the top of the user stack. There is one, and nothing schedules it yet.
+A `Process` (`src/process.rs`) is a user program, the address space it runs in and its state while it does not run: an `AddressSpace` and a `TrapFrame`. There are two, and the scheduler runs them in turn (see "Scheduler").
 
-`Process::new(kernel, pages)` builds the address space with `AddressSpace::process`, then calls `user::load` on it. A process's address space holds its user pages and every mapping of the kernel, so a trap from U-mode needs no `satp` switch: the trap vector, the kernel stack, the trap stack, the MMIO blocks and the free RAM behind `page::ALLOCATOR` are at the same addresses as in the kernel's own space, without the `U` bit, so U-mode faults on them.
+`Process::new(kernel, pages, arguments)` builds the address space with `AddressSpace::process`, calls `user::load` on it, and builds the frame the process starts from with `TrapFrame::at_entry`: `user::ENTRY`, `user::STACK_TOP`, and the two arguments, which the program finds in `a0` and `a1`. A process that has never run and one that was interrupted are the same thing, a frame to restore.
 
-The kernel's mappings are shared, not rebuilt. `AddressSpace::process` allocates a root table and copies the kernel root's 512 entries into it, so both roots point at the same lower-level tables. A process costs one root table plus what its user pages need (two tables and two pages today), not the tables of a whole identity mapping. Sharing rests on one split of the root table:
+A process's address space holds its user pages and every mapping of the kernel, so a trap from U-mode needs no `satp` switch: the trap vector, the kernel stack, the trap stack, the MMIO blocks and the free RAM behind `page::ALLOCATOR` are at the same addresses as in the kernel's own space, without the `U` bit, so U-mode faults on them.
+
+The kernel's mappings are shared, not rebuilt. `AddressSpace::process` allocates a root table and copies the kernel root's 512 entries into it, so both roots point at the same lower-level tables. A process costs one root table plus what its user pages need (two tables and two pages today), not the tables of a whole identity mapping. Both processes map their pages at the same user addresses, each under its own root. Sharing rests on one split of the root table:
 
 | Root entry | Virtual addresses | Holds | Tables owned by |
 |------------|-------------------|-------|-----------------|
@@ -138,15 +142,32 @@ The kernel's mappings are shared, not rebuilt. `AddressSpace::process` allocates
 
 `map` panics on a user mapping outside root entry 1 and on a kernel mapping inside it, and `AddressSpace::process` panics if the kernel root's entry 1 is in use. So a user page can never land in a table that another address space sees. The tables processes share with the kernel are not written after `AddressSpace::kernel` returns: `identity_map` is private, and `map_user` only writes under root entry 1, which is never shared. `kmain` binds the kernel's space without `mut`, so nothing maps a user page into it.
 
-`process::CURRENT`, an `InterruptLock<Option<Process>>`, holds the process U-mode runs, where the trap handler can reach it. `Process::run` never returns. It:
+Two methods are all the scheduler needs. `Process::suspend(frame)` copies the frame of the trap that interrupted the process into it. `Process::resume` activates the process's address space (`AddressSpace::activate`: `satp` and the two `sfence.vma`) and returns the saved frame, so `satp` never changes without the frame that goes with it. `Process::satp` is the value `satp` holds while the process runs.
 
-1. activates the process's address space (`AddressSpace::activate`: `satp` and the two `sfence.vma`). The kernel is still running on the kernel stack, mapped at the same address in both spaces. `sstatus.SIE` is clear and `sscratch` still holds `_trap_stack_top`;
-2. moves the process into `CURRENT`, in one statement, so the guard is gone before the next step;
-3. calls `trap::enter_user` with the entry point and the stack top.
+Not there yet: freeing a process (it would free its root and the tables under root entry 1, never a shared one), and a process that ends or waits (see "Scheduler").
 
-`satp` then keeps the process's root table: nothing switches back to the kernel's. The `ecall` arm of `trap_handler` panics unless `satp` holds the root table of `CURRENT` (`Process::satp`).
+## Scheduler
 
-Not there yet: a second process and the switch between two, the trap frame saved in the `Process`, freeing a process (it would free its root and the tables under root entry 1, never a shared one).
+`scheduler::SCHEDULER` (`src/scheduler.rs`), an `InterruptLock<Scheduler>`, holds every process in a `Vec`, and the index of the one U-mode runs, where the trap handler can reach them. `kmain` adds the two processes with `Scheduler::add`, which is unsafe: the caller promises that the process was built from the kernel's address space. That promise is what lets the trap handler activate any of them later.
+
+`scheduler::run` never returns. It starts the first process added:
+
+1. in one statement, it locks the scheduler, calls `Process::resume` on the current process and keeps the returned frame in a local, so the guard is gone before the next step. The kernel is still running on the kernel stack, mapped at the same address in every space. `sstatus.SIE` is clear and `sscratch` still holds `_trap_stack_top`;
+2. it calls `trap::enter_user` with that frame.
+
+From then on the processes take turns, one timer interrupt each, in the order they were added (round-robin). On each timer interrupt `trap_handler` calls `Scheduler::switch(frame)` with the frame `trap_entry` pushed, which:
+
+1. suspends the current process with the frame;
+2. moves to the next index, back to 0 after the last;
+3. resumes that process: `satp` now holds its root table, and its saved frame is copied over the one on the kernel stack.
+
+`trap_handler` returns, and `trap_entry` restores the registers and `sepc` from the frame as after any trap: the `sret` lands in the other process. Every process but the first is entered this way, with the frame `Process::new` built. With one process in the table the switch copies the frame out and back.
+
+There is one kernel stack, and the frame is copied, not the stack pointer switched. That is enough while a switch only happens at the end of a trap handler: the handler's own stack frames are gone by the `sret`, so nothing of the outgoing process is left on the kernel stack. The cost comes with a process that must wait inside the kernel, in the middle of a system call: its kernel stack frames would have to survive while another process traps onto the same stack. That step needs a kernel stack per process and a switch of stack pointers.
+
+The switch does not touch `sstatus`: both processes were interrupted in U-mode, so `SPP` is already clear. The second `sfence.vma` of `activate` flushes the outgoing process's translations, which matters here: both processes use the same user addresses, and there are no ASIDs.
+
+Not there yet: a system call that gives up the processor or ends the process, a process that waits (every process is always ready to run), priorities, and removing a process from the table.
 
 ## Timer
 
@@ -154,7 +175,7 @@ mret uses the Sstc extension: S-mode writes the deadline to `stimecmp`, and the 
 
 `time` counts at the `timebase-frequency` of the device tree, 10 MHz on QEMU virt. `timer::init` receives it and stores it in `TICKS_PER_SECOND`, where the trap handler finds it.
 
-- `timer::init` then arms the first deadline and enables `sie.STIE`. It must run before `trap::enter_user`: `stimecmp` holds an arbitrary value until the first write, so the interrupt may already be pending.
+- `timer::init` then arms the first deadline, sets `scounteren.TM` so that U-mode can read `time` (see "User mode"), and enables `sie.STIE`. It must run before `trap::enter_user`: `stimecmp` holds an arbitrary value until the first write, so the interrupt may already be pending.
 - `timer::arm` sets `stimecmp = time + TICKS_PER_SECOND`. Writing `stimecmp` also clears the pending interrupt, so the handler must re-arm before `sret` or it traps again immediately. A late tick shifts the next one instead of firing a burst to catch up.
 
 ## External interrupts
@@ -197,7 +218,7 @@ The device addresses, the end of RAM and the place of the device tree come from 
 - `alloc` pops the head and zeroes the page. It returns `None` when RAM is exhausted.
 - `free` pushes the page back, so the next `alloc` returns the page freed last. It panics on an address that is not a page boundary inside free RAM, but does not detect a page freed twice.
 
-The allocator is a global, `page::ALLOCATOR`, behind an `InterruptLock` (see "Locking"), so `kmain` and the trap handler both reach it. A static is built at compile time and `Allocator::new` needs the end of RAM, so the global starts empty (`alloc` returns `None`) and `kmain` replaces it with `Allocator::new` through the lock. `paging`, `process` and `user` take the allocator by `&mut`, borrowed from the guard.
+The allocator is a global, `page::ALLOCATOR`, behind an `InterruptLock` (see "Locking"), so `kmain` and the heap both reach it. A static is built at compile time and `Allocator::new` needs the end of RAM, so the global starts empty (`alloc` returns `None`) and `kmain` replaces it with `Allocator::new` through the lock. `paging`, `process` and `user` take the allocator by `&mut`, borrowed from the guard.
 
 ## Kernel heap
 
@@ -214,7 +235,7 @@ The free lists sit behind their own `InterruptLock`. `alloc` takes it first and,
 
 ## Locking
 
-`InterruptLock<T>` (`src/lock.rs`) wraps a value that both `kmain` and the trap handler use. It stores the value and a `held` flag.
+`InterruptLock<T>` (`src/lock.rs`) wraps a value that both `kmain` and the trap handler use, as `scheduler::SCHEDULER` is. It stores the value and a `held` flag.
 
 - `lock` clears `sstatus.SIE` with one `csrrci`, which also returns the previous value, then sets `held`. It returns a guard that dereferences to the value.
 - Dropping the guard clears `held`, then sets `sstatus.SIE` again only if it was set when the lock was taken. The kernel never sets `SIE` today, so no guard ever enables interrupts.
@@ -246,7 +267,7 @@ A device's range need not start or end on a page boundary: the mapping covers ev
 
 `AddressSpace::process` builds the address space of a process from the kernel's: see "Processes".
 
-`AddressSpace::activate` writes `satp` (mode 8 for Sv39, plus the root table's physical page number) between two `sfence.vma` (the first orders the page table writes before the switch, the second flushes the TLB), then reads `satp` back and panics if the hart ignored the write. Because the mapping is the identity, the instruction after the `csrw`, the stack, `stvec` and every pointer the kernel already holds stay valid. It runs twice: `kmain` activates the kernel's address space before any interrupt can be taken, which turns paging on, and `Process::run` activates the process's. There are no ASIDs, so the second `sfence.vma` flushes every translation of the previous space. User pages are mapped before the process's space is activated, so no other `sfence.vma` is needed for them.
+`AddressSpace::activate` writes `satp` (mode 8 for Sv39, plus the root table's physical page number) between two `sfence.vma` (the first orders the page table writes before the switch, the second flushes the TLB), then reads `satp` back and panics if the hart ignored the write. Because the mapping is the identity, the instruction after the `csrw`, the stack, `stvec` and every pointer the kernel already holds stay valid. `kmain` activates the kernel's address space before any interrupt can be taken, which turns paging on; `scheduler::run` activates the first process's, and `Scheduler::switch` the next process's on every timer interrupt. There are no ASIDs, so the second `sfence.vma` flushes every translation of the previous space. User pages are mapped before the process's space is activated, so no other `sfence.vma` is needed for them.
 
 Any access outside these ranges, or against their permissions, raises a page fault (`scause` 12, 13 or 15), which `trap_handler` turns into a panic. A write to `.rodata` panics with `store page fault`.
 
@@ -257,14 +278,15 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
 | `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), the page and heap demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
 | `src/device_tree.rs` | Flattened device tree parser: `DeviceTree`, its `mmio` / `memory` / `timebase_frequency` lookups, `Nodes`, `Node::property` / `reg`, `Error` |
-| `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame`, `trap_handler`, cause names, `enter_user`, `disable_interrupts` |
+| `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame` (the registers and `sepc`; `at_entry` builds the one a program starts from), `trap_handler`, cause names, `enter_user`, `disable_interrupts` |
 | `src/lock.rs` | `InterruptLock`: a value reached with interrupts masked, one holder at a time |
 | `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free`, and the global `ALLOCATOR` |
 | `src/heap.rs` | Kernel heap: the `#[global_allocator]`, size classes of blocks carved from pages of `page::ALLOCATOR` |
 | `src/paging.rs` | `AddressSpace`: Sv39 page tables, the kernel's identity mapping (`kernel`), a process's space sharing it (`process`), `map_user`, `activate` (writes `satp`), `satp`, `USER_START` |
-| `src/process.rs` | `Process`: an address space, an entry point and a user stack; `new`, `run` (switches `satp`, drops to U-mode), `satp`, and the global `CURRENT` |
-| `src/user.rs` | The user program and `load`, which maps its code and stack pages into a process's address space |
-| `src/timer.rs` | Supervisor timer: `init` (records the frequency), `arm` (programs `stimecmp`) |
+| `src/process.rs` | `Process`: an address space and the frame it resumes from; `new`, `suspend` (saves a frame), `resume` (switches `satp`, returns the frame), `satp` |
+| `src/scheduler.rs` | `Scheduler`: the processes and the current one; `add`, `switch` (round-robin, on the timer interrupt), the global `SCHEDULER`, and `run` (drops to U-mode in the first process) |
+| `src/user.rs` | The user program (a system call, then a wait on `time`, in a loop) and `load`, which maps its code and stack pages into a process's address space |
+| `src/timer.rs` | Supervisor timer: `init` (records the frequency, opens `time` to U-mode), `arm` (programs `stimecmp`) |
 | `src/plic.rs` | PLIC driver for hart 0's S-mode context: `init`, `claim`, `complete` |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!`, `handle_interrupt` (echoes received bytes) |
 | `src/test_device.rs` | QEMU's test device: `init`, and `power_off`, which ends the emulation with an exit code |
@@ -286,7 +308,7 @@ Any access outside these ranges, or against their permissions, raises a page fau
 
 The kernel never stops by itself, so the script builds it with the `boot-test` Cargo feature, which adds two power-offs through QEMU's test device (`src/test_device.rs`, one 32-bit register at the address the device tree gives, `0x10_0000`):
 
-- the trap handler powers off with success right after printing the first `tick`. Writing `0x5555` makes QEMU exit with status 0;
+- the trap handler powers off with success right after printing the fourth `tick` (`BOOT_TEST_TICKS` in `src/trap.rs`): each of the two processes has then run twice, so the output shows each one resuming with the count it had reached. Writing `0x5555` makes QEMU exit with status 0;
 - the panic handler powers off with failure after printing the message. Writing `0x3333 | 1 << 16` makes QEMU exit with status 1.
 
 Without the feature neither happens: `cargo run` ticks until QEMU is quit, and a panic leaves the hart halted, where GDB can inspect it. Both call sites test `cfg!(feature = "boot-test")`, not `#[cfg]`, so the default build that CI lints still compiles them.
@@ -297,7 +319,7 @@ The script then checks three things:
 - the exit code, which must be 0;
 - that QEMU exits within 120 seconds, build included. After that the script kills QEMU and fails.
 
-The first tick comes one second of guest time after `timer::init`, and the expected output has the user program's `ecall` line before it. The script runs QEMU with `-icount shift=10`, which advances guest time by 1024 ns per executed instruction instead of following the host clock: the tick always lands about a million instructions after the `ecall`, however slow the host is, and the test does not wait a real second.
+A tick comes every second of guest time, and a user program makes a system call when it starts or resumes, then every 0.75 second while it runs (`kmain` passes it three quarters of the timer frequency). The expected output has two `ecall` lines between two ticks. The script runs QEMU with `-icount shift=10`, which advances guest time by 1024 ns per executed instruction instead of following the host clock, so the order of the lines does not depend on how slow the host is, and the test does not wait four real seconds. Guest time then counts the kernel's instructions too, and the debug build runs more of them than the release build. That shifts every line by the instructions the kernel ran before it, against a margin of a quarter of a second, about 240 000 instructions, between a process's second system call and the tick that follows. The shift does not add up from one tick to the next: a process that resumes finds its wait over and makes its system call at once.
 
 When the expected output changes, edit `tests/boot.expected` by hand.
 
@@ -323,7 +345,9 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - The kernel's page tables are shared by every process and are not written after `AddressSpace::kernel` returns. A kernel mapping added later would show up in every process if it falls under a root entry that was already in use, and in none of the existing ones if it needs a new root entry: that step must copy the entry into every process's root, and run an `sfence.vma`.
 - User virtual addresses are `0x4000_0000..0x8000_0000` (root entry 1, from `paging::USER_START`) and the kernel maps nothing there: `map` panics on either side. A device or RAM that the device tree places in that gigabyte panics at boot.
 - The kernel's `AddressSpace` is a local of `kmain`, which never returns. Creating a process from the trap handler will need it in a global. `Platform` is not needed for that: a process is built from the kernel's root table.
-- Once `Process::run` has run, `satp` holds the process's root table, in U-mode and in the trap handler alike. The kernel's own address space is never active again.
+- Once `scheduler::run` has run, `satp` holds the root table of the current process, in U-mode and in the trap handler alike, except inside `Scheduler::switch`. The kernel's own address space is never active again.
+- A process that waits inside the kernel cannot be switched out: there is one kernel stack, and `Scheduler::switch` only copies the frame of a trap from U-mode (see "Scheduler"). The timer arm of `trap_handler` panics on an interrupt taken in S-mode for that reason.
+- `trap::enter_user` runs `fence.i` once, after `kmain` has loaded both programs. A program copied into a page later needs its own `fence.i` before U-mode runs it.
 - There is no console until `probe` finds the UART in the device tree: a print before that is dropped, and a panic before that halts without a message (and, under `boot-test`, without a power-off, so the boot test fails on its timeout with an empty output). Break on the panic handler with GDB to read the message.
 - The device tree blob is only read by `probe`, before paging is on, and `Platform` holds values, not references into the blob. The page allocator still never hands out the blob's pages: later steps will read the tree again (interrupt numbers, other harts, VirtIO devices).
 - A driver's base address is 0 until its `init` runs. `uart::print` and `test_device::power_off` test it, because the panic handler can run before `probe` is done. `plic` and `timer` do not: `plic::claim` and `timer::arm` only run in the trap handler, on an interrupt their own `init` enables.
@@ -339,12 +363,12 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - The user program is trusted: any exception it raises other than `ecall` panics the kernel.
 - `sstatus.SIE` is never set, so interrupts only land while U-mode runs, never in kernel code. `trap_entry` saves only integer registers. That is safe because `mstatus.FS` is Off after reset: a floating-point instruction would trap as illegal instead of corrupting state.
 - The UART has no lock. Every print happens with `sstatus.SIE` clear, in `kmain` or in the trap handler, so no line is interrupted by another. The panic handler still calls `trap::disable_interrupts` before printing, so that it stays correct if kernel code later runs with interrupts on. It also clears `sie`: `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and the unarmed timer stays pending, so `halt` would otherwise spin at full speed.
-- An `InterruptLock` guard must be dropped before `trap::enter_user`, which never returns: the lock would stay held and the first `lock` in the trap handler would panic. `kmain` drops its `page::ALLOCATOR` guard before `Process::run` for that reason, and `Process::run` takes the `process::CURRENT` guard for one statement only.
+- An `InterruptLock` guard must be dropped before `trap::enter_user`, which never returns: the lock would stay held and the first `lock` in the trap handler would panic. `kmain` drops its `page::ALLOCATOR` guard before `scheduler::run` for that reason, and `scheduler::run` takes the `scheduler::SCHEDULER` guard for one statement only. The same holds for the `sret` at the end of `trap_entry`: `trap_handler` drops every guard before it returns.
 - The panic handler must not take an `InterruptLock`. A panic can start while one is held, and no guard is dropped after it (the target aborts on panic, and the handler never returns), so the lock stays held. Nothing runs afterwards, so that is harmless as long as the handler only prints.
-- `InterruptLock` guards must be dropped in the reverse order of their locks, which scoping does by default. There is no nesting count: with interrupts on, dropping the outer guard first would enable them while the inner lock is still held. Three locks exist, `page::ALLOCATOR`, the heap's and `process::CURRENT`, and the only nesting is the heap's lock, then `page::ALLOCATOR`, in `Heap::alloc`.
-- Nothing may allocate from the heap (`Box`, `Vec`) while holding the `page::ALLOCATOR` guard: a refill would lock `page::ALLOCATOR` a second time and panic. `kmain` runs its heap demonstration after dropping the guard for that reason.
+- `InterruptLock` guards must be dropped in the reverse order of their locks, which scoping does by default. There is no nesting count: with interrupts on, dropping the outer guard first would enable them while the inner lock is still held. Three locks exist, `page::ALLOCATOR`, the heap's and `scheduler::SCHEDULER`. The nesting is always in the same order: `scheduler::SCHEDULER` (in `Scheduler::add`, when the `Vec` grows), then the heap's lock, then `page::ALLOCATOR` (in `Heap::alloc`).
+- Nothing may allocate from the heap (`Box`, `Vec`) while holding the `page::ALLOCATOR` guard: a refill would lock `page::ALLOCATOR` a second time and panic. `kmain` adds the processes to the scheduler and runs its heap demonstration after dropping the guard for that reason.
 - The panic handler must not allocate, for the same reason it must not take an `InterruptLock`: a panic can start inside the heap, with its lock held. It formats the message straight to the UART, with no `format!` and no `String`.
-- The trap handler does not use the heap yet. It could: interrupts only land while U-mode runs, so only an exception raised inside the heap can find its lock held, and every exception but an S-mode breakpoint panics.
+- The trap handler does not use the heap yet: `Scheduler::switch` does not allocate. It could: interrupts only land while U-mode runs, so only an exception raised inside the heap can find its lock held, and every exception but an S-mode breakpoint panics.
 - The kernel is linked at `0x8000_0000` and is not relocatable: RAM must start there, whatever its size. `-m` can change freely; a machine whose RAM starts elsewhere needs `ORIGIN` in `linker.ld` changed.
 - A fault before `trap::init` runs (`stvec = 0`), or in M-mode (`mtvec = 0`), still loops silently at address 0. Use GDB to see where it started.
 
@@ -372,7 +396,7 @@ Done:
 B. Processes (Marz 6–8):
 
 - [x] `Process` with its own address space; the kernel is mapped in each one without the `U` bit
-- [ ] Context switch and a round-robin scheduler on the timer tick
+- [x] Context switch and a round-robin scheduler on the timer tick
 - [ ] System call table: `write`, `exit`, `yield`, with checked copies from user memory
 - [ ] ELF loader for a user program embedded in the kernel image
 

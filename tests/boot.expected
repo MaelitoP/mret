@@ -4,11 +4,21 @@ uart at 0x?, plic at 0x?, test device at 0x?
 allocated pages at 0x? and 0x?
 freed 0x?, next allocation reuses 0x?
 paging on (Sv39, identity-mapped)
-created process: satp 0x?, entry 0x?, stack top 0x?
+created process 0: satp 0x?, entry 0x?, stack top 0x?
+created process 1: satp 0x?, entry 0x?, stack top 0x?
 boxed 42 at 0x?
 freed the box, next box reuses 0x?
 vector of 100 squares at 0x?, sum 328350
 a request above one page fails
-ecall from U-mode: syscall 42
-trap handler allocated and freed page 0x?
+ecall from process 0: syscall 42, a0 = 1
+ecall from process 0: syscall 42, a0 = 2
+tick
+ecall from process 1: syscall 43, a0 = 1
+ecall from process 1: syscall 43, a0 = 2
+tick
+ecall from process 0: syscall 42, a0 = 3
+ecall from process 0: syscall 42, a0 = 4
+tick
+ecall from process 1: syscall 43, a0 = 3
+ecall from process 1: syscall 43, a0 = 4
 tick

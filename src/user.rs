@@ -9,14 +9,26 @@ const STACK_BOTTOM: usize = ENTRY + PAGE_SIZE;
 pub const STACK_TOP: usize = STACK_BOTTOM + PAGE_SIZE;
 
 // Runs at ENTRY, not where it is linked: it must stay position independent.
+// Enters with the system call number to use in a0 and the count of `time` units to wait between
+// two system calls in a1. It passes the number of system calls made so far in a0.
 global_asm!(
     ".pushsection .rodata.user_program",
     ".global user_program_start",
     ".global user_program_end",
     "user_program_start:",
-    "li a7, 42",
-    "ecall",
+    "sd a0, -8(sp)",
+    "mv s1, a1",
+    "li s2, 0",
     "1:",
+    "addi s2, s2, 1",
+    "ld a7, -8(sp)",
+    "mv a0, s2",
+    "ecall",
+    "rdtime t0",
+    "add t0, t0, s1",
+    "2:",
+    "rdtime t1",
+    "bltu t1, t0, 2b",
     "j 1b",
     "user_program_end:",
     ".popsection",
