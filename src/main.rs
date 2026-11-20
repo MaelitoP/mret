@@ -12,6 +12,7 @@ mod paging;
 mod plic;
 mod process;
 mod scheduler;
+mod syscall;
 mod test_device;
 mod timer;
 mod trap;
@@ -27,8 +28,8 @@ use device_tree::DeviceTree;
 use uart::println;
 
 const MIB: usize = 1 << 20;
-// One process per entry: the number tells their system calls apart.
-const USER_SYSCALLS: [usize; 2] = [42, 43];
+// One process per entry, which writes it.
+const PROCESS_TEXTS: [&str; 2] = ["hello from process 0\n", "hello from process 1\n"];
 
 unsafe extern "C" {
     static _text_start: [u8; 0];
@@ -108,9 +109,8 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // under the kernel stack, and the UART, PLIC and test device blocks, which is everything the
     // kernel touches.
     unsafe { kernel_space.activate() };
-    let pause = platform.timebase_frequency * 3 / 4;
-    let processes = USER_SYSCALLS.map(|syscall| {
-        process::Process::new(&kernel_space, &mut pages, [syscall, pause])
+    let processes = PROCESS_TEXTS.map(|text| {
+        process::Process::new(&kernel_space, &mut pages, text.as_bytes())
             .expect("free RAM holds the process")
     });
     // The scheduler's table grows on the heap, which locks `page::ALLOCATOR` to refill, and

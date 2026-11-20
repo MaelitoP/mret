@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::page;
-use crate::paging::{AddressSpace, OutOfMemory};
+use crate::paging::{AddressSpace, BadAddress, OutOfMemory};
 use crate::trap::TrapFrame;
 use crate::user;
 
@@ -13,28 +13,39 @@ pub struct Process {
 
 impl Process {
     /// Builds an address space that shares the mappings of `kernel`, the space built by
-    /// `AddressSpace::kernel`, and loads the user program into it. The program starts with
-    /// `arguments` in `a0` and `a1`.
+    /// `AddressSpace::kernel`, and loads the user program into it with `text`, which the program
+    /// writes (see `user::load`).
     ///
     /// # Panics
     ///
-    /// If `kernel` maps anything in the user range, or if the user program is larger than a page.
+    /// If `kernel` maps anything in the user range, if the user program is larger than a page, or
+    /// if `text` is larger than half a page.
     pub fn new(
         kernel: &AddressSpace,
         pages: &mut page::Allocator,
-        arguments: [usize; 2],
+        text: &[u8],
     ) -> Result<Self, OutOfMemory> {
         let mut address_space = AddressSpace::process(kernel, pages)?;
-        user::load(&mut address_space, pages)?;
+        let frame = user::load(&mut address_space, pages, text)?;
         Ok(Self {
             address_space,
-            frame: TrapFrame::at_entry(user::ENTRY, user::STACK_TOP, arguments),
+            frame,
         })
     }
 
     /// The value `satp` holds while this process runs.
     pub fn satp(&self) -> usize {
         self.address_space.satp()
+    }
+
+    /// Copies the bytes at user address `source` into `destination`, as
+    /// `AddressSpace::read_user` does.
+    ///
+    /// # Errors
+    ///
+    /// `BadAddress` if a byte of the range is not on a readable user page of this process.
+    pub fn read_user(&self, source: usize, destination: &mut [u8]) -> Result<(), BadAddress> {
+        self.address_space.read_user(source, destination)
     }
 
     /// Records `frame`, the state U-mode was interrupted in, as where this process resumes.

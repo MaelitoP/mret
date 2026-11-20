@@ -7,15 +7,20 @@ use crate::trap::{self, TrapFrame};
 /// Empty until `kmain` adds the processes.
 pub static SCHEDULER: InterruptLock<Scheduler> = InterruptLock::new(Scheduler::new());
 
-/// The processes, and which one U-mode runs. They take turns in the order they were added.
+/// The processes, and which one U-mode runs. They take turns in the order they were added. A
+/// process's index in the table is its number, and stays its number after it exits: its slot is
+/// then `None`.
 ///
 /// Every process was built by `Process::new` from the space `AddressSpace::kernel` returned,
 /// the one the kernel ran in before the first process: `add` requires it, `switch` and `run`
 /// rely on it.
 pub struct Scheduler {
-    processes: Vec<Process>,
+    processes: Vec<Option<Process>>,
     current: usize,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoProcessLeft;
 
 impl Scheduler {
     const fn new() -> Self {
@@ -34,7 +39,7 @@ impl Scheduler {
     /// If the table cannot grow: it holds at most 8 processes while the heap serves at most one
     /// page.
     pub unsafe fn add(&mut self, process: Process) {
-        self.processes.push(process);
+        self.processes.push(Some(process));
     }
 
     pub fn current_index(&self) -> usize {
@@ -43,22 +48,56 @@ impl Scheduler {
 
     /// # Panics
     ///
-    /// If no process was added.
+    /// If no process was added, or if the current process has exited.
     pub fn current(&self) -> &Process {
-        &self.processes[self.current]
+        self.processes[self.current]
+            .as_ref()
+            .expect("the current process has not exited")
     }
 
     /// Suspends the current process with `frame`, the state its trap interrupted, and makes the
-    /// next one current: `satp` holds its address space and `frame` the state it resumes from.
+    /// next process current: `satp` holds its address space and `frame` the state it resumes from.
+    /// When no other process is left, the next one is the current one.
+    ///
+    /// # Panics
+    ///
+    /// If no process was added, or if the current process has exited.
+    pub fn switch(&mut self, frame: &mut TrapFrame) {
+        self.processes[self.current]
+            .as_mut()
+            .expect("the current process has not exited")
+            .suspend(frame);
+        self.resume_next(frame)
+            .expect("the current process is still in the table");
+    }
+
+    /// Takes the current process out of the round-robin for good, without saving `frame`, and
+    /// makes the next process current as `switch` does.
+    ///
+    /// # Errors
+    ///
+    /// `NoProcessLeft` if it was the last process. `frame` is unchanged, and the kernel must not
+    /// return to U-mode.
     ///
     /// # Panics
     ///
     /// If no process was added.
-    pub fn switch(&mut self, frame: &mut TrapFrame) {
-        self.processes[self.current].suspend(frame);
-        self.current = (self.current + 1) % self.processes.len();
+    pub fn exit_current(&mut self, frame: &mut TrapFrame) -> Result<(), NoProcessLeft> {
+        self.processes[self.current] = None;
+        self.resume_next(frame)
+    }
+
+    /// Makes the first process still in the table after the current one, in round-robin order,
+    /// current, and resumes it into `frame`. The current process comes last.
+    fn resume_next(&mut self, frame: &mut TrapFrame) -> Result<(), NoProcessLeft> {
+        let count = self.processes.len();
+        self.current = (1..=count)
+            .map(|step| (self.current + step) % count)
+            .find(|&index| self.processes[index].is_some())
+            .ok_or(NoProcessLeft)?;
         // SAFETY: `add` guarantees that every process was built from the kernel's address space.
-        *frame = unsafe { self.processes[self.current].resume() };
+        *frame = unsafe { self.current().resume() };
+        Ok(())
     }
 }
 

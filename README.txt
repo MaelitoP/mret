@@ -15,29 +15,34 @@ The kernel prints:
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000: RAM 0x80000000..0x88000000 (128 MiB), timebase 10000000 Hz
     uart at 0x10000000, plic at 0xc000000, test device at 0x100000
-    allocated pages at 0x80028000 and 0x80029000
-    freed 0x80028000, next allocation reuses 0x80028000
+    allocated pages at 0x8002a000 and 0x8002b000
+    freed 0x8002a000, next allocation reuses 0x8002a000
     paging on (Sv39, identity-mapped)
-    created process 0: satp 0x8000000000080070, entry 0x40000000, stack top 0x40002000
-    created process 1: satp 0x8000000000080075, entry 0x40000000, stack top 0x40002000
-    boxed 42 at 0x8007b000
-    freed the box, next box reuses 0x8007b000
-    vector of 100 squares at 0x80081000, sum 328350
+    created process 0: satp 0x8000000000080072, entry 0x40000000, stack top 0x40002000
+    created process 1: satp 0x8000000000080077, entry 0x40000000, stack top 0x40002000
+    boxed 42 at 0x8007d000
+    freed the box, next box reuses 0x8007d000
+    vector of 100 squares at 0x80083000, sum 328350
     a request above one page fails
-    ecall from process 0: syscall 42, a0 = 1
-    ecall from process 0: syscall 42, a0 = 2
-    tick
-    ecall from process 1: syscall 43, a0 = 1
-    ecall from process 1: syscall 43, a0 = 2
-    tick
-    ecall from process 0: syscall 42, a0 = 3
-    ecall from process 0: syscall 42, a0 = 4
-    tick
-    ...
+    hello from process 0
+    hello from process 1
+    hello from process 0
+    hello from process 1
+    process 0: system call 1 failed: bad address
+    process 0: system call 1 failed: bad address
+    process 0: system call 1 failed: bad address
+    process 0: system call 0 failed: unknown system call
+    process 0 exited with status 0
+    process 1: system call 1 failed: bad address
+    process 1: system call 1 failed: bad address
+    process 1: system call 1 failed: bad address
+    process 1: system call 0 failed: unknown system call
+    process 1 exited with status 0
+    no process left
 
-The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. After them come the system calls of two processes that run the same user program, each in its own address space. A process makes a system call when it starts or resumes, then every 0.75 second while it runs, and passes a count in a0. Every second the supervisor timer interrupt prints "tick" and the kernel switches to the other process, which carries on from the count it had reached. Characters typed in the console are echoed back between ticks.
+The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. After them come two processes that run the same user program, each in its own address space, and ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist: the kernel refuses all four and says so, and the process checks that it got the errors before it exits. When the last process exits, the kernel powers QEMU off.
 
-Quit QEMU with Ctrl-A, then X.
+To stop QEMU before that, press Ctrl-A, then X.
 
 To debug the boot sequence, start QEMU paused and listening for GDB on port 1234:
 

@@ -1,11 +1,10 @@
 use core::arch::{asm, global_asm, naked_asm};
 use core::mem::offset_of;
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::plic;
 use crate::scheduler;
-use crate::test_device::{self, ExitCode};
+use crate::syscall;
 use crate::timer;
 use crate::uart::{self, println};
 
@@ -23,10 +22,6 @@ const SP: usize = 2;
 const A0: usize = 10;
 const A1: usize = 11;
 const A7: usize = 17;
-// Two turns for each process: each one is seen resuming once.
-const BOOT_TEST_TICKS: usize = 2 * crate::USER_SYSCALLS.len();
-
-static TICKS: AtomicUsize = AtomicUsize::new(0);
 
 // `trap_entry` and `enter_user` address x`n` at `(n - 1) * 8` from the start of the frame.
 const _: () = assert!(offset_of!(TrapFrame, registers) == 0);
@@ -89,24 +84,32 @@ pub struct TrapFrame {
 
 impl TrapFrame {
     /// The frame of a program that has not run yet: it starts at `entry` with the stack pointer
-    /// at `stack_top`, `arguments` in `a0` and `a1`, and every other register zeroed.
-    pub fn at_entry(entry: usize, stack_top: usize, arguments: [usize; 2]) -> Self {
+    /// at `stack_pointer`, `arguments` in `a0` and `a1`, and every other register zeroed.
+    pub fn at_entry(entry: usize, stack_pointer: usize, arguments: [usize; 2]) -> Self {
         let mut frame = Self {
             registers: [0; 31],
             sepc: entry,
         };
-        frame.registers[SP - 1] = stack_top;
+        frame.registers[SP - 1] = stack_pointer;
         frame.registers[A0 - 1] = arguments[0];
         frame.registers[A1 - 1] = arguments[1];
         frame
     }
 
-    fn a0(&self) -> usize {
+    pub fn a0(&self) -> usize {
         self.registers[A0 - 1]
     }
 
-    fn a7(&self) -> usize {
+    pub fn a1(&self) -> usize {
+        self.registers[A1 - 1]
+    }
+
+    pub fn a7(&self) -> usize {
         self.registers[A7 - 1]
+    }
+
+    pub fn set_a0(&mut self, value: usize) {
+        self.registers[A0 - 1] = value;
     }
 }
 
@@ -170,35 +173,25 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 "timer interrupt taken in S-mode"
             );
             println!("tick");
-            if cfg!(feature = "boot-test")
-                && TICKS.fetch_add(1, Ordering::Relaxed) + 1 == BOOT_TEST_TICKS
-            {
-                test_device::power_off(ExitCode::Success);
-            }
             timer::arm();
             scheduler::SCHEDULER.lock().switch(frame);
         }
         SUPERVISOR_EXTERNAL_INTERRUPT => external_interrupt(),
-        // The kernel cannot read a U-mode instruction to measure it.
+        // A U-mode breakpoint panics with the other exceptions: user faults are not handled yet.
         BREAKPOINT if csr_read!("sstatus") & SSTATUS_SPP != 0 => {
             println!("breakpoint at {:#x}", frame.sepc);
             frame.sepc += instruction_len(frame.sepc);
         }
         USER_ENVIRONMENT_CALL => {
-            let scheduler = scheduler::SCHEDULER.lock();
-            println!(
-                "ecall from process {}: syscall {}, a0 = {}",
-                scheduler.current_index(),
-                frame.a7(),
-                frame.a0()
-            );
             assert_eq!(
                 csr_read!("satp"),
-                scheduler.current().satp(),
+                scheduler::SCHEDULER.lock().current().satp(),
                 "ecall outside the current process's address space"
             );
-            // ecall has no compressed encoding.
+            // ecall has no compressed encoding. Advanced before the dispatch: yield and exit
+            // replace the frame.
             frame.sepc += 4;
+            syscall::handle(frame);
         }
         _ => panic!(
             "unhandled trap: {} (scause {scause:#x}) at sepc {:#x}, stval {stval:#x}",

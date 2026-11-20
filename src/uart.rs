@@ -23,8 +23,8 @@ fn reg(offset: usize) -> *mut u8 {
 }
 
 fn read(offset: usize) -> u8 {
-    // SAFETY: `init` set BASE to the NS16550A's MMIO block. Before `init` only `print` can be
-    // called, and it stops when BASE is 0.
+    // SAFETY: `init` set BASE to the NS16550A's MMIO block. Before `init` only `print` and
+    // `print_bytes` can be called, and they stop when BASE is 0.
     unsafe { reg(offset).read_volatile() }
 }
 
@@ -74,16 +74,20 @@ pub fn handle_interrupt() {
     }
 }
 
+fn put_bytes(bytes: &[u8]) {
+    for &byte in bytes {
+        if byte == b'\n' {
+            put(b'\r');
+        }
+        put(byte);
+    }
+}
+
 struct Uart;
 
 impl Write for Uart {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            if byte == b'\n' {
-                put(b'\r');
-            }
-            put(byte);
-        }
+        put_bytes(s.as_bytes());
         Ok(())
     }
 }
@@ -91,6 +95,13 @@ impl Write for Uart {
 pub fn print(args: fmt::Arguments) {
     if BASE.load(Ordering::Relaxed) != 0 {
         let _ = Uart.write_fmt(args);
+    }
+}
+
+/// Prints bytes that need not be UTF-8, with the same `\n` to `\r\n` translation as `print`.
+pub fn print_bytes(bytes: &[u8]) {
+    if BASE.load(Ordering::Relaxed) != 0 {
+        put_bytes(bytes);
     }
 }
 

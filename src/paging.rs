@@ -1,4 +1,5 @@
 use core::arch::asm;
+use core::mem;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
 
@@ -70,6 +71,9 @@ impl Privilege {
 #[derive(Debug)]
 pub struct OutOfMemory;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadAddress;
+
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 struct Entry(usize);
@@ -95,8 +99,16 @@ impl Entry {
         self.0 & PTE_VALID != 0
     }
 
+    fn is_table(self) -> bool {
+        self.0 & (PTE_VALID | PTE_READ | PTE_WRITE | PTE_EXECUTE) == PTE_VALID
+    }
+
+    fn paddr(self) -> usize {
+        self.0 >> PTE_PPN_SHIFT << PAGE_SHIFT
+    }
+
     fn child(self) -> *mut Entry {
-        ptr::with_exposed_provenance_mut(self.0 >> PTE_PPN_SHIFT << PAGE_SHIFT)
+        ptr::with_exposed_provenance_mut(self.paddr())
     }
 }
 
@@ -241,6 +253,64 @@ impl AddressSpace {
         // SAFETY: same entry as the read above.
         unsafe { entry.write(Entry::leaf(paddr, permissions, privilege)) };
         Ok(())
+    }
+
+    /// Copies the bytes at user virtual address `source` into `destination`, through the identity
+    /// mapping of each page: the kernel never reads a user page through its user address. A
+    /// `destination` of length 0 reads nothing and checks nothing.
+    ///
+    /// # Errors
+    ///
+    /// `BadAddress` if a byte of the range is not on a readable user page of this space: unmapped,
+    /// mapped for the kernel only, or not in the lower half. `destination` may then hold part of
+    /// the range.
+    pub fn read_user(&self, source: usize, destination: &mut [u8]) -> Result<(), BadAddress> {
+        let mut vaddr = source;
+        let mut rest = destination;
+        while !rest.is_empty() {
+            let paddr = self
+                .translate_user(vaddr, Permissions::Read)
+                .ok_or(BadAddress)?;
+            let len = rest.len().min(PAGE_SIZE - vaddr % PAGE_SIZE);
+            let (chunk, tail) = mem::take(&mut rest).split_at_mut(len);
+            // SAFETY: `paddr..paddr + len` is inside one user page, which `map_user` took from
+            // `page::ALLOCATOR`: free RAM, identity-mapped in every address space. No reference to
+            // a user page exists, and `chunk` is borrowed exclusively, so the two do not overlap.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ptr::with_exposed_provenance(paddr),
+                    chunk.as_mut_ptr(),
+                    len,
+                )
+            };
+            // Cannot wrap: `translate_user` refuses every address from `LOWER_HALF_END` up.
+            vaddr += len;
+            rest = tail;
+        }
+        Ok(())
+    }
+
+    /// The physical address `vaddr` maps to, if its page is a user page that allows `permissions`.
+    fn translate_user(&self, vaddr: usize, permissions: Permissions) -> Option<usize> {
+        // `index` ignores the bits above the lower half, so a non-canonical address would alias
+        // one in it.
+        if vaddr >= LOWER_HALF_END {
+            return None;
+        }
+        let mut table = self.root.as_ptr();
+        for level in (1..LEVELS).rev() {
+            // SAFETY: `table` is the root or a table reached through a table entry: a whole page of
+            // initialized entries. The index is below 512.
+            let entry = unsafe { table.add(index(vaddr, level)).read() };
+            if !entry.is_table() {
+                return None;
+            }
+            table = entry.child();
+        }
+        // SAFETY: `table` is a level 0 table reached through table entries.
+        let leaf = unsafe { table.add(index(vaddr, 0)).read() };
+        let needed = PTE_VALID | PTE_USER | permissions.bits();
+        (leaf.0 & needed == needed).then(|| leaf.paddr() + vaddr % PAGE_SIZE)
     }
 
     /// Points `satp` at this address space, which turns paging on if it was off.
