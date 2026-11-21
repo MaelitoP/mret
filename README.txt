@@ -15,14 +15,17 @@ The kernel prints:
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000: RAM 0x80000000..0x88000000 (128 MiB), timebase 10000000 Hz
     uart at 0x10000000, plic at 0xc000000, test device at 0x100000
-    allocated pages at 0x8002a000 and 0x8002b000
-    freed 0x8002a000, next allocation reuses 0x8002a000
+    allocated pages at 0x80030000 and 0x80031000
+    freed 0x80030000, next allocation reuses 0x80030000
     paging on (Sv39, identity-mapped)
-    created process 0: satp 0x8000000000080072, entry 0x40000000, stack top 0x40002000
-    created process 1: satp 0x8000000000080077, entry 0x40000000, stack top 0x40002000
-    boxed 42 at 0x8007d000
-    freed the box, next box reuses 0x8007d000
-    vector of 100 squares at 0x80083000, sum 328350
+    user program: entry 0x400001fc, stack top 0x7ffff000
+    refused a truncated ELF: a header or a segment is outside the file
+    refused an ELF larger than its allowed addresses: segment outside the allowed addresses
+    created process 0: satp 0x8000000000080078
+    created process 1: satp 0x8000000000080081
+    boxed 42 at 0x8008b000
+    freed the box, next box reuses 0x8008b000
+    vector of 100 squares at 0x80091000, sum 328350
     a request above one page fails
     hello from process 0
     hello from process 1
@@ -40,7 +43,7 @@ The kernel prints:
     process 1 exited with status 0
     no process left
 
-The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. After them come two processes that run the same user program, each in its own address space, and ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist: the kernel refuses all four and says so, and the process checks that it got the errors before it exits. When the last process exits, the kernel powers QEMU off.
+The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. The user program is a separate executable (the user crate), built with the kernel and embedded in its image as an ELF file. The kernel checks the file before it maps anything, and shows two files it refuses: one cut short, and one with a segment above the addresses it is allowed. After that come two processes that run the program, each in its own address space, and ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist: the kernel refuses all four and says so, and the process checks that it got the errors before it exits. When the last process exits, the kernel powers QEMU off.
 
 To stop QEMU before that, press Ctrl-A, then X.
 

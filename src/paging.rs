@@ -17,8 +17,10 @@ const SATP_MODE_SV39: usize = 8 << 60;
 // User pages live under this root entry and kernel mappings never do, so a process shares the
 // kernel's tables without ever writing them.
 const USER_ROOT_INDEX: usize = 1;
+const ROOT_ENTRY_SHIFT: usize = PAGE_SHIFT + INDEX_BITS * (LEVELS - 1);
 /// The first user virtual address: the user range is the gigabyte that starts here.
-pub const USER_START: usize = USER_ROOT_INDEX << (PAGE_SHIFT + INDEX_BITS * (LEVELS - 1));
+pub const USER_START: usize = USER_ROOT_INDEX << ROOT_ENTRY_SHIFT;
+pub const USER_END: usize = (USER_ROOT_INDEX + 1) << ROOT_ENTRY_SHIFT;
 
 const PTE_VALID: usize = 1 << 0;
 const PTE_READ: usize = 1 << 1;

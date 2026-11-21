@@ -8,7 +8,7 @@ RISC-V has three privilege modes. mret uses all three:
 |------|-------|------------------------|
 | M (Machine) | 3 | `_start` in `src/boot.rs`: full hardware access, the "firmware" |
 | S (Supervisor) | 1 | `kmain`, then the trap handler: the kernel |
-| U (User) | 0 | two processes (`src/process.rs`) running a hand-written program (`src/user.rs`), one at a time (`src/scheduler.rs`), which ask the kernel for services through system calls (`src/syscall.rs`) |
+| U (User) | 0 | two processes (`src/process.rs`) running the user program (the `user` crate, an ELF executable loaded by `src/user.rs`), one at a time (`src/scheduler.rs`), which ask the kernel for services through system calls (`src/syscall.rs`) |
 
 QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret does the machine-mode setup itself.
 
@@ -27,7 +27,7 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space and turns paging on, creates two processes (`Process::new`, see "Processes") and hands them to the scheduler, demonstrates the kernel heap, arms the timer, sets up the PLIC, then switches to the first process's address space and drops to U-mode with `scheduler::run` (see "Scheduler"). From then on the kernel only runs in the trap handler, until the last process exits and the kernel powers QEMU off (see "System calls").
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space and turns paging on, checks the embedded user program (`Elf::parse`, see "User mode"), creates two processes from it (`Process::new`, see "Processes") and hands them to the scheduler, shows two ELF files it refuses, demonstrates the kernel heap, arms the timer, sets up the PLIC, then switches to the first process's address space and drops to U-mode with `scheduler::run` (see "Scheduler"). From then on the kernel only runs in the trap handler, until the last process exits and the kernel powers QEMU off (see "System calls").
 
 ## Device tree
 
@@ -109,25 +109,58 @@ Every other cause panics with its name, `scause`, `sepc` and `stval`.
 
 ## User mode
 
-`src/user.rs` holds one program, written in `global_asm!` and linked into the kernel's `.rodata`. Both processes run it, told apart by their arguments: the address of the process's text in `a0` and its length in `a1`, which the program keeps in `s1` and `s2`. It writes the text and yields, twice, so the lines of the two processes alternate. Then it makes four system calls that must fail:
+The user program is the `user` crate: a `#![no_std]`, `#![no_main]` Rust binary, built as an ordinary ELF64 executable and embedded in the kernel image (see "Build pipeline"). `user/linker.ld` links it at `0x4000_0000` (`paging::USER_START`), with `.text`, `.rodata` and `.data` and `.bss` each starting on a page boundary, so the linker writes one loadable segment per permission: read-execute, read-only (absent when the program has no constant data, as in the release build) and read-write.
 
-- a `write` of 16 bytes from 8 bytes below `user::STACK_TOP`: the range starts on its stack page and runs into the unmapped page above it;
+Both processes run it, told apart by their arguments: `_start(text, length)` receives the address of the process's text in `a0` and its length in `a1`. It writes the text and yields, twice, so the lines of the two processes alternate. Then it makes four system calls that must fail:
+
+- a `write` of 16 bytes from 8 bytes below the top of its stack: the range starts on its stack page and runs into the unmapped page above it. The program finds the top of its stack from its arguments: the text ends there;
 - a `write` of 16 bytes from `0x8000_0000`, where `linker.ld` places the kernel image, mapped in every process without the `U` bit;
 - a `write` of 8 bytes from the stack page's last 8 bytes with bit 63 set: a non-canonical address whose Sv39 index bits are those of a mapped user page (see "Virtual memory");
-- system call 0 (`syscall::UNASSIGNED`).
+- system call 0 (`abi::UNASSIGNED`).
 
-It compares each result with the error it expects, and exits with status 0 if all four match, 1 if not. The system call numbers and the error values come from `src/syscall.rs` as `const` operands of the `global_asm!`. The registers only survive the other process's turn because the kernel saves and restores them.
+It compares each result with the error it expects, and exits with status 0 if all four match, 1 if not (2 if it panics). The round counter is a static with an initial value and the count of unexpected results a zeroed static, so the program has a `.data` and a `.bss`: it only behaves if the kernel copied the first and zeroed the second. `.bss` starts on a page of its own, so the read-write segment is two pages, the second with no byte in the file: reading the count faults if the loader stopped at `p_filesz`. The alignment also keeps the layout valid for a program with no `.data`. The system call numbers and the error values come from the `abi` crate, which the kernel and the program both depend on. The registers only survive the other process's turn because the kernel saves and restores them.
 
-`user::load(space, pages, text)` maps two new pages into a process's address space with `map_user`, copies the program into the first one and `text` to the top of the second, both through their physical address, and returns the frame the program starts from:
+### The ELF loader
+
+`user::PROGRAM` is the ELF file, placed in the kernel's `.rodata` by `include_bytes!`. Its bytes have no alignment, and the kernel treats them as untrusted: `exec` (roadmap C) will hand the same code a file the kernel did not build.
+
+`Elf::parse(file, allowed)` (`src/elf.rs`) reads the file in place, as `src/device_tree.rs` reads the device tree: every field is read with `from_le_bytes` from a checked slice, never through a struct cast, and a bad file is an `elf::Error`, not a panic. It checks everything before anything is mapped, and returns an `Elf`: the entry point and at most 8 `Segment`s (an address, the bytes to copy there, a size in memory, permissions).
+
+| Check | Error |
+|-------|-------|
+| the file starts with `\x7fELF` | `BadMagic` |
+| 64-bit, little-endian, program headers of 56 bytes each | `UnsupportedFormat` |
+| `e_type` is `ET_EXEC`: no position-independent executable, no relocation | `UnsupportedType` |
+| `e_machine` is `EM_RISCV` | `UnsupportedMachine` |
+| the header, the program header table and each segment's `p_filesz` bytes are inside the file | `Truncated` |
+| no `PT_INTERP`, `PT_DYNAMIC` or `PT_TLS` program header | `UnsupportedSegment` |
+| `p_flags` is read, read-write or read-execute: nothing writable is executable, and a page table entry cannot say write-only | `BadPermissions` |
+| `p_filesz <= p_memsz`, `p_vaddr + p_memsz` rounded up to a page does not overflow, `p_vaddr` and `p_offset` are congruent modulo the page size | `MalformedSegment` |
+| every page the segment touches is inside `allowed` | `SegmentOutOfRange` |
+| the segments come by ascending address and no two share a page | `Overlap` |
+| at most 8 loadable segments that take memory | `TooManySegments` |
+| `e_entry` is inside a read-execute segment | `BadEntry` |
+
+Only `PT_LOAD` program headers become segments. One with `p_memsz` 0 is skipped, and every other type is ignored (the linker writes `PT_GNU_STACK` and `PT_RISCV_ATTRIBUTES`). The ELF specification requires loadable segments in ascending order, so comparing each one with the end of the previous one is the whole overlap check, and two segments on one page are refused instead of mapped with the union of their permissions. Section headers are never read.
+
+`kmain` parses the program once, with `user::SEGMENT_RANGE` as the allowed range, and panics with the error if it is refused: the kernel built that file. `demonstrate_refused_elf` then shows two refusals, which the boot test checks: the file cut to its first page, which keeps the headers and loses the segments (`Truncated`), and the whole file with the program's first page as the only allowed range, so a later segment ends above it (`SegmentOutOfRange`, the check that keeps a segment off the stack). The other errors are not exercised until the parser has host unit tests (roadmap T).
+
+`user::load(space, pages, program, text)` maps the program into a process's address space and returns the frame it starts from. It cannot fail on the file any more, only run out of memory:
+
+- for each segment, it maps a new page with `map_user` at every page the segment touches, with the segment's permissions, and copies the segment's bytes into them through their physical address, starting at the segment's offset in its first page. Pages come zeroed from the allocator, so the bytes from `p_filesz` to `p_memsz` (`.bss`) and the rest of the last page read as zero;
+- it maps one stack page and copies `text` to its top.
 
 | Virtual address | What | Permissions |
 |-----------------|------|-------------|
-| `0x4000_0000` (`user::ENTRY`) | code page | read, execute, user |
-| `0x4000_1000` | stack page, `user::STACK_TOP` is its end; the text sits at the top, the stack grows down from below it | read, write, user |
+| `0x4000_0000..` | the program's segments, where its ELF file places them, inside `user::SEGMENT_RANGE` (`0x4000_0000..0x7fff_e000`) | those of each segment, user |
+| `0x7fff_e000` | stack page, `user::STACK_TOP` (`0x7fff_f000`) is its end; the text sits at the top, the stack grows down from below it | read, write, user |
+| `0x7fff_f000` | the last page of the user range, never mapped | |
 
-The frame is `TrapFrame::at_entry` with `user::ENTRY`, the stack pointer just below the text and 16-byte aligned, and the text's address and length as the two arguments. The kernel hands the text over on the process's own stack, where `write` can read it, the way `exec` will pass arguments later. `load` panics if the text is larger than half a page, to leave room for the stack.
+The stack is one page and does not grow. It sits at the top of the user range, away from the addresses a program is linked at, and `user::SEGMENT_RANGE` stops below it: a segment that would overlap the stack is outside the allowed range. The page above it stays unmapped so that a range running past the top of the stack faults on an unmapped page.
 
-The program runs at `user::ENTRY`, not at its link address, so it must stay position independent. The two pages only exist in the process's address space (see "Processes"): the kernel's own page tables do not map them.
+The frame is `TrapFrame::at_entry` with the program's entry point, the stack pointer just below the text and 16-byte aligned, and the text's address and length as the two arguments. The kernel hands the text over on the process's own stack, where `write` can read it, the way `exec` will pass arguments later. `load` panics if the text is larger than half a page, to leave room for the stack, and if a segment is outside `user::SEGMENT_RANGE`: an `Elf` does not record the range it was parsed with, so `load` asserts it.
+
+The program runs at the addresses it was linked at, so it need not be position independent. Its pages only exist in the process's address space (see "Processes"): the kernel's own page tables do not map them. When loading fails for lack of memory, the pages already mapped are not freed (see "Processes").
 
 `trap::enter_user(frame)` never returns. It saves the kernel stack pointer in `sscratch`, clears `sstatus.SPP`, sets `sepc` from the frame, runs `fence.i` so that instruction fetch sees the copied program, points `sp` at the frame and jumps to `trap_return`, the end of `trap_entry`, which restores `sepc` and the 31 registers from the frame and runs `sret`. It runs once, for the first process. The frame it is given was built by `TrapFrame::at_entry`: the entry point, the stack pointer, the two arguments, and zero in every other register, so no kernel value leaks. It does not touch `satp`: `scheduler::run` switches to the process's address space before calling it. The stack `kmain` ran on becomes the stack of every later trap from U-mode.
 
@@ -137,11 +170,11 @@ In U-mode the hart takes supervisor interrupts whatever `sstatus.SIE` holds, so 
 
 A `Process` (`src/process.rs`) is a user program, the address space it runs in and its state while it does not run: an `AddressSpace` and a `TrapFrame`. There are two, and the scheduler runs them in turn (see "Scheduler").
 
-`Process::new(kernel, pages, text)` builds the address space with `AddressSpace::process` and calls `user::load` on it, which returns the frame the process starts from (see "User mode"). `kmain` gives each process its own text from `PROCESS_TEXTS`. A process that has never run and one that was interrupted are the same thing, a frame to restore.
+`Process::new(kernel, pages, program, text)` builds the address space with `AddressSpace::process` and calls `user::load` on it with `program`, the `Elf` that `kmain` parsed, which returns the frame the process starts from (see "User mode"). `kmain` gives each process the same program and its own text from `PROCESS_TEXTS`. A process that has never run and one that was interrupted are the same thing, a frame to restore.
 
 A process's address space holds its user pages and every mapping of the kernel, so a trap from U-mode needs no `satp` switch: the trap vector, the kernel stack, the trap stack, the MMIO blocks and the free RAM behind `page::ALLOCATOR` are at the same addresses as in the kernel's own space, without the `U` bit, so U-mode faults on them.
 
-The kernel's mappings are shared, not rebuilt. `AddressSpace::process` allocates a root table and copies the kernel root's 512 entries into it, so both roots point at the same lower-level tables. A process costs one root table plus what its user pages need (two tables and two pages today), not the tables of a whole identity mapping. Both processes map their pages at the same user addresses, each under its own root. Sharing rests on one split of the root table:
+The kernel's mappings are shared, not rebuilt. `AddressSpace::process` allocates a root table and copies the kernel root's 512 entries into it, so both roots point at the same lower-level tables. A process costs one root table plus what its user pages need (three tables, one page per page of the program's segments, three or four today, and the stack page), not the tables of a whole identity mapping. Both processes map their pages at the same user addresses, each under its own root. Sharing rests on one split of the root table:
 
 | Root entry | Virtual addresses | Holds | Tables owned by |
 |------------|-------------------|-------|-----------------|
@@ -189,9 +222,9 @@ A process asks the kernel for a service with `ecall`: the system call number in 
 | 2 (`YIELD`) | `yield` | | 0 |
 | 3 (`EXIT`) | `exit` | status in `a0` | does not return |
 
-0 (`UNASSIGNED`) is never assigned. The numbers are constants of `src/syscall.rs`, and the user program takes them as `const` operands of its `global_asm!`, so there is one definition.
+0 (`UNASSIGNED`) is never assigned. The numbers are constants of the `abi` crate (`abi/src/lib.rs`), which the kernel and the user program both depend on, so there is one definition.
 
-A call that fails returns a negative value in `a0`, the discriminant of `syscall::Error`: -1 (`BadAddress`) when a byte of a `write` range is not on a readable user page of the process, -2 (`UnknownSystemCall`) for a number that is not in the table. A negative value never reads as a count of bytes. The process is not killed and the kernel does not panic: it prints `process N: system call M failed: <error>` and returns to the process. A call that succeeds prints nothing of its own.
+A call that fails returns a negative value in `a0`, the discriminant of `abi::Error`: -1 (`BadAddress`) when a byte of a `write` range is not on a readable user page of the process, -2 (`UnknownSystemCall`) for a number that is not in the table. A negative value never reads as a count of bytes. The process is not killed and the kernel does not panic: it prints `process N: system call M failed: <error>` and returns to the process. A call that succeeds prints nothing of its own.
 
 - `write(address, length)` copies at most 256 bytes (`WRITE_BUFFER_SIZE`) into a buffer on the kernel stack with `Process::read_user` (see "Virtual memory"), then prints them to the UART, turning `\n` into `\r\n` as `println!` does. It returns how many it printed: a longer `write` is a short write, and the program calls again for the rest. A length of 0 prints nothing and returns 0 without checking the address. Copying first means a range that is bad anywhere in its first 256 bytes prints nothing; a bad byte past them is reported by the next call, which starts there. The scheduler lock is held for the copy only, and the bytes are printed after the guard is dropped.
 - `yield` returns 0 and calls `Scheduler::switch`, as the timer interrupt does: the process gives up the rest of its turn, and the next process runs at once. The result is written before the switch, which replaces the frame.
@@ -282,7 +315,7 @@ The kernel runs with Sv39 paging on: a virtual address is 39 bits, translated by
 
 - an unmapped page, or a page mapped for the kernel only (no `U`), such as the kernel image every process maps;
 - an entry above level 0 that is not a table. `map` never writes one, but the walk does not rely on it: it is the check between a user pointer and kernel memory;
-- an address at or above `LOWER_HALF_END` (2^38). `index` ignores the bits above bit 38, so a non-canonical address such as `0x8000_0000_4000_1ff8` would otherwise alias a user page.
+- an address at or above `LOWER_HALF_END` (2^38). `index` ignores the bits above bit 38, so a non-canonical address such as `0x8000_0000_7fff_eff8` would otherwise alias a user page.
 
 A range that crosses a page boundary is checked page by page, as it is copied, so a range whose second page is unmapped fails with part of it already in `destination`. Every step starts from an address below 2^38 and advances by at most a page, so `source + length` never wraps and needs no separate overflow check: a range that would wrap fails at its first page past the lower half. A length of 0 reads and checks nothing.
 
@@ -312,17 +345,18 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | File | Role |
 |------|------|
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
-| `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), `PROCESS_TEXTS`, the page and heap demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
+| `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), `PROCESS_TEXTS`, the page, refused ELF and heap demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
 | `src/device_tree.rs` | Flattened device tree parser: `DeviceTree`, its `mmio` / `memory` / `timebase_frequency` lookups, `Nodes`, `Node::property` / `reg`, `Error` |
 | `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame` (the registers and `sepc`; `at_entry` builds the one a program starts from; `a0`, `a1`, `a7`, `set_a0` for system calls), `trap_handler`, cause names, `enter_user`, `disable_interrupts` |
-| `src/syscall.rs` | System calls: the numbers (`WRITE`, `YIELD`, `EXIT`, and `UNASSIGNED`), `Error`, `handle` (the dispatch on `a7`), `write`, `exit` |
+| `src/syscall.rs` | System calls: `handle` (the dispatch on `a7`), `write`, `exit` |
+| `src/elf.rs` | ELF64 parser: `Elf::parse` (every check on an untrusted executable), `Elf::entry` / `segments`, `Segment`, `Error` |
 | `src/lock.rs` | `InterruptLock`: a value reached with interrupts masked, one holder at a time |
 | `src/page.rs` | `Allocator`: physical page allocator (free list), `alloc` / `free`, and the global `ALLOCATOR` |
 | `src/heap.rs` | Kernel heap: the `#[global_allocator]`, size classes of blocks carved from pages of `page::ALLOCATOR` |
-| `src/paging.rs` | `AddressSpace`: Sv39 page tables, the kernel's identity mapping (`kernel`), a process's space sharing it (`process`), `map_user`, `read_user` (the checked read of user memory) and `BadAddress`, `activate` (writes `satp`), `satp`, `USER_START` |
+| `src/paging.rs` | `AddressSpace`: Sv39 page tables, the kernel's identity mapping (`kernel`), a process's space sharing it (`process`), `map_user`, `read_user` (the checked read of user memory) and `BadAddress`, `activate` (writes `satp`), `satp`, `USER_START` and `USER_END` |
 | `src/process.rs` | `Process`: an address space and the frame it resumes from; `new`, `read_user`, `suspend` (saves a frame), `resume` (switches `satp`, returns the frame), `satp` |
 | `src/scheduler.rs` | `Scheduler`: the processes and the current one; `add`, `switch` (round-robin, on the timer interrupt and on `yield`), `exit_current` and `NoProcessLeft`, the global `SCHEDULER`, and `run` (drops to U-mode in the first process) |
-| `src/user.rs` | The user program (writes its text and yields twice, checks that four bad system calls fail, exits) and `load`, which maps its code and stack pages into a process's address space and copies its text to the top of the stack |
+| `src/user.rs` | `PROGRAM` (the embedded ELF file), `SEGMENT_RANGE` and `STACK_TOP` (where a program's segments and its stack go), and `load`, which maps an `Elf`'s segments and a stack page into a process's address space and copies its text to the top of the stack |
 | `src/timer.rs` | Supervisor timer: `init` (records the frequency, closes the counters to U-mode), `arm` (programs `stimecmp`) |
 | `src/plic.rs` | PLIC driver for hart 0's S-mode context: `init`, `claim`, `complete` |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!`, `print_bytes` (bytes that need not be UTF-8), `handle_interrupt` (echoes received bytes) |
@@ -330,14 +364,24 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `tests/boot.py` | Boot test: runs the kernel under QEMU, checks the console output and the exit code |
 | `tests/boot.expected` | Console output the boot test expects, with every hexadecimal value masked as `0x?` |
 | `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_trap_stack_top` / `_stack_guard_*` / `_stack_top` / `_free_ram_start` symbols |
-| `build.rs` | Passes `linker.ld` to the linker |
+| `build.rs` | Passes `linker.ld` to the linker, builds the `user` crate and passes the path of its ELF file to the kernel (`USER_ELF`) |
+| `abi/src/lib.rs` | The `abi` crate, shared by the kernel and the user program: the system call numbers (`WRITE`, `YIELD`, `EXIT`, and `UNASSIGNED`) and `Error` |
+| `user/src/main.rs` | The user program (writes its text and yields twice, checks that four bad system calls fail, exits) and its `ecall` wrappers |
+| `user/linker.ld` | The user program's layout: linked at `0x4000_0000`, one page-aligned zone per permission |
+| `user/build.rs` | Passes `user/linker.ld` to the linker and strips the symbols and debug sections |
 | `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, the components (`clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustfmt`) |
 | `.github/workflows/ci.yml` | CI: format, lint and build checks, then the boot test, on every push and pull request |
 
 ## Build pipeline
 
-`cargo build` compiles for `riscv64gc-unknown-none-elf` (`no_std`, `no_main`, panic aborts) and links with Rust's built-in `rust-lld` using `linker.ld`. No GNU cross toolchain is involved. `cargo run` hands the ELF to `qemu-system-riscv64 -kernel`, which loads it at its link addresses.
+`cargo build` compiles for `riscv64gc-unknown-none-elf` (`no_std`, `no_main`, panic aborts) and links with Rust's built-in `rust-lld` using `linker.ld`. No GNU cross toolchain is involved.
+
+The repository is a Cargo workspace of three packages: the kernel at the root, `abi` and `user`. The kernel must embed the user program's ELF file, and stable Cargo cannot make one package's binary an input of another, so the kernel's `build.rs` builds it: it runs `cargo build --package user` for the same target and profile, with `OUT_DIR/user` as the target and build directory, and passes the path of the result to the kernel in the `USER_ELF` environment variable, which `include_bytes!` reads. The nested build has its own directory because the outer `cargo` holds the lock of the main one and the nested one would wait for it forever; `build.rs` sets `CARGO_BUILD_BUILD_DIR` as well as `--target-dir`, for the case where a build directory is configured apart from the target directory. `build.rs` removes `RUSTC_WORKSPACE_WRAPPER` from its environment: `cargo clippy` sets it, and the nested build must produce the program, not lint it. It runs again when a file under `user/` or `abi/` changes. The user program is linked with `user/linker.ld` and without its symbols and debug sections, which would be most of the file and are of no use inside the kernel image.
+
+The root package is the workspace's default member, so `cargo build`, `cargo run` and `cargo clippy` act on the kernel (and build the user program through `build.rs`). `cargo fmt` formats the three packages; linting `user` needs `cargo clippy --workspace`.
+
+`cargo run` hands the kernel's ELF to `qemu-system-riscv64 -kernel`, which loads it at its link addresses.
 
 ## Boot test
 
@@ -351,7 +395,7 @@ The script then checks three things:
 - the exit code, which must be 0;
 - that QEMU exits within 120 seconds, build included. After that the script kills QEMU and fails.
 
-No `tick` appears in the expected output. The processes take turns through `yield`, not the timer, and the last one exits before the first timer interrupt, which comes one second of guest time after `timer::init`. The script runs QEMU with `-icount shift=10`, which advances guest time by 1024 ns per executed instruction instead of following the host clock, so that holds however slow the host is. The debug build, which runs the most kernel instructions, powers off about 0.22 second of guest time after `timer::init`, the release build about 0.02 second: a margin of about 0.78 second, some 760 000 instructions, before a `tick` would land in the output. The boot test does not exercise the switch on the timer interrupt.
+No `tick` appears in the expected output. The processes take turns through `yield`, not the timer, and the last one exits before the first timer interrupt, which comes one second of guest time after `timer::init`. The script runs QEMU with `-icount shift=10`, which advances guest time by 1024 ns per executed instruction instead of following the host clock, so that holds however slow the host is. The debug build, which runs the most kernel instructions, powers off about 0.24 second of guest time after `timer::init`, the release build about 0.02 second: a margin of about 0.76 second, some 740 000 instructions, before a `tick` would land in the output. The boot test does not exercise the switch on the timer interrupt.
 
 When the expected output changes, edit `tests/boot.expected` by hand.
 
@@ -361,8 +405,8 @@ When the expected output changes, edit `tests/boot.expected` by hand.
 
 1. `rustup toolchain install` installs the toolchain pinned in `rust-toolchain.toml`. `clippy` and `rustfmt` are listed there because the runner's rustup uses the minimal profile, which leaves them out.
 2. `cargo fmt --check`
-3. `cargo clippy -- -D warnings`, which denies rustc warnings as well as clippy's
-4. `cargo build`
+3. `cargo clippy --workspace -- -D warnings`, which denies rustc warnings as well as clippy's, in the kernel, `abi` and `user`
+4. `cargo build`, which builds the user program too (see "Build pipeline")
 5. `cargo build --release`
 6. `apt-get update`, then `apt-get install qemu-system-riscv`, which provides `qemu-system-riscv64` (QEMU 10.2)
 7. `python3 tests/boot.py`
@@ -379,7 +423,7 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - The kernel's `AddressSpace` is a local of `kmain`, which never returns. Creating a process from the trap handler will need it in a global. `Platform` is not needed for that: a process is built from the kernel's root table.
 - Once `scheduler::run` has run, `satp` holds the root table of the current process, in U-mode and in the trap handler alike, except inside `Scheduler::switch` and `Scheduler::exit_current`. After the last process exits it still holds that process's root until the power-off. The kernel's own address space is never active again.
 - A process that waits inside the kernel cannot be switched out: there is one kernel stack, and `Scheduler::switch` only copies the frame of a trap from U-mode (see "Scheduler"). The timer arm of `trap_handler` panics on an interrupt taken in S-mode for that reason.
-- `trap::enter_user` runs `fence.i` once, after `kmain` has loaded both programs. A program copied into a page later needs its own `fence.i` before U-mode runs it.
+- `trap::enter_user` runs `fence.i` once, after `kmain` has loaded the program into both processes: `user::load` writes the code through the pages' physical addresses, and no process has run yet. A program loaded later (`exec`) needs its own `fence.i` before U-mode runs it.
 - There is no console until `probe` finds the UART in the device tree: a print before that is dropped, and a panic before that halts without a message (and, under `boot-test`, without a power-off, so the boot test fails on its timeout with an empty output). Break on the panic handler with GDB to read the message.
 - The device tree blob is only read by `probe`, before paging is on, and `Platform` holds values, not references into the blob. The page allocator still never hands out the blob's pages: later steps will read the tree again (interrupt numbers, other harts, VirtIO devices).
 - A driver's base address is 0 until its `init` runs. `uart::print` and `test_device::power_off` test it, because the panic handler can run before `probe` is done. `plic` and `timer` do not: `plic::claim` and `timer::arm` only run in the trap handler, on an interrupt their own `init` enables.
@@ -393,8 +437,11 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - There is one kernel stack. A trap from U-mode always finds it at the depth `enter_user` left it, so nothing in `kmain`'s frame is overwritten. Nothing in that frame is reachable from the trap handler, so state the handler needs must be a global.
 - The kernel never touches a user page through its user virtual address: `sstatus.SUM` is clear, so that access from S-mode is a page fault. It uses the identity mapping of the same physical page.
 - An address a process passes in a system call is never dereferenced or made into a slice: the kernel reads user memory only through `AddressSpace::read_user`, which checks every page of the range in the process's own table first. A future `copy_to_user` must check the `W` bit the same way.
-- The user program is trusted: any exception it raises other than `ecall` panics the kernel. A system call with a bad number or a bad address is not an exception: it returns an error to the process.
-- The boot test relies on the processes exiting before the first timer tick, with a margin of about 0.78 second of guest time in the debug build (see "Boot test"). A longer user program, or a slower kernel path, can bring a `tick` into the output.
+- The user program's file is not trusted, its code still is. `Elf::parse` refuses a bad file before anything is mapped, but any exception the running program raises other than `ecall` panics the kernel: a well-formed ELF can still hold an illegal instruction or touch an unmapped page.
+- `user::load` checks nothing about the program: every check is in `Elf::parse`, and an `Elf` only comes from it. `load` only asserts that each segment is inside `user::SEGMENT_RANGE`, since `Elf::parse` takes the range as a parameter, and `map_user` panics on a page that is already mapped: `load` must be given a fresh address space.
+- `user/linker.ld` gives the program's address as a number, which must be inside `user::SEGMENT_RANGE`. If it is not, `Elf::parse` refuses the program and `kmain` panics with `segment outside the allowed addresses`.
+- The system call ABI is the `abi` crate: a change there rebuilds the kernel and the user program together. A program read from disk later will have been built against some version of it. A system call with a bad number or a bad address is not an exception: it returns an error to the process.
+- The boot test relies on the processes exiting before the first timer tick, with a margin of about 0.76 second of guest time in the debug build (see "Boot test"). A longer user program, or a slower kernel path, can bring a `tick` into the output.
 - `sstatus.SIE` is never set, so interrupts only land while U-mode runs, never in kernel code. `trap_entry` saves only integer registers. That is safe because `mstatus.FS` is Off after reset: a floating-point instruction would trap as illegal instead of corrupting state.
 - The UART has no lock. Every print happens with `sstatus.SIE` clear, in `kmain` or in the trap handler, so no line is interrupted by another. The panic handler still calls `trap::disable_interrupts` before printing, so that it stays correct if kernel code later runs with interrupts on. It also clears `sie`: `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and the unarmed timer stays pending, so `halt` would otherwise spin at full speed.
 - An `InterruptLock` guard must be dropped before `trap::enter_user`, which never returns: the lock would stay held and the first `lock` in the trap handler would panic. `kmain` drops its `page::ALLOCATOR` guard before `scheduler::run` for that reason, and `scheduler::run` takes the `scheduler::SCHEDULER` guard for one statement only. The same holds for the `sret` at the end of `trap_entry`: `trap_handler` drops every guard before it returns.
@@ -432,7 +479,7 @@ B. Processes (Marz 6–8):
 - [x] `Process` with its own address space; the kernel is mapped in each one without the `U` bit
 - [x] Context switch and a round-robin scheduler on the timer tick
 - [x] System call table: `write`, `exit`, `yield`, with checked copies from user memory
-- [ ] ELF loader for a user program embedded in the kernel image
+- [x] ELF loader for a user program embedded in the kernel image
 
 C. Storage (Marz 9–11):
 
@@ -450,6 +497,6 @@ D. Beyond the course:
 T. Tests and CI (interleaved with the chapters above):
 
 - [ ] Fault boot tests: a boot variant that must panic with a given cause, starting with the kernel stack overflow
-- [ ] Host unit tests (`cargo test`) for the logic that needs no hardware: Sv39 index and entry encoding, device tree parsing
+- [ ] Host unit tests (`cargo test`) for the logic that needs no hardware: Sv39 index and entry encoding, device tree parsing, ELF parsing (every `elf::Error`)
 - [ ] In-kernel benchmarks under QEMU's deterministic instruction counting, checked in CI: cost per operation against a committed baseline, and cost at N against 2N to catch a change of algorithmic complexity
 - [ ] Size budgets in CI: kernel image size and boot instruction count must stay under a committed limit

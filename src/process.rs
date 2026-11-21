@@ -1,5 +1,4 @@
-use core::fmt;
-
+use crate::elf::Elf;
 use crate::page;
 use crate::paging::{AddressSpace, BadAddress, OutOfMemory};
 use crate::trap::TrapFrame;
@@ -13,20 +12,21 @@ pub struct Process {
 
 impl Process {
     /// Builds an address space that shares the mappings of `kernel`, the space built by
-    /// `AddressSpace::kernel`, and loads the user program into it with `text`, which the program
-    /// writes (see `user::load`).
+    /// `AddressSpace::kernel`, and loads `program` into it with `text`, which the program writes
+    /// (see `user::load`).
     ///
     /// # Panics
     ///
-    /// If `kernel` maps anything in the user range, if the user program is larger than a page, or
-    /// if `text` is larger than half a page.
+    /// If `kernel` maps anything in the user range, if a segment of `program` is outside
+    /// `user::SEGMENT_RANGE`, or if `text` is larger than half a page.
     pub fn new(
         kernel: &AddressSpace,
         pages: &mut page::Allocator,
+        program: &Elf,
         text: &[u8],
     ) -> Result<Self, OutOfMemory> {
         let mut address_space = AddressSpace::process(kernel, pages)?;
-        let frame = user::load(&mut address_space, pages, text)?;
+        let frame = user::load(&mut address_space, pages, program, text)?;
         Ok(Self {
             address_space,
             frame,
@@ -64,17 +64,5 @@ impl Process {
         // the same addresses. Nothing maps into it or frees it afterwards.
         unsafe { self.address_space.activate() };
         self.frame
-    }
-}
-
-impl fmt::Display for Process {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "satp {:#x}, entry {:#x}, stack top {:#x}",
-            self.satp(),
-            user::ENTRY,
-            user::STACK_TOP
-        )
     }
 }

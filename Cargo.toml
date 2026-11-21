@@ -1,7 +1,13 @@
+[workspace]
+members = ["abi", "user"]
+
 [package]
 name = "mret"
 version = "0.1.0"
 edition = "2024"
+
+[dependencies]
+abi = { path = "abi" }
 
 [features]
 boot-test = []

@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod boot;
 mod device_tree;
+mod elf;
 mod heap;
 mod lock;
 mod page;
@@ -25,6 +26,7 @@ use core::arch::asm;
 use core::ops::Range;
 use core::panic::PanicInfo;
 use device_tree::DeviceTree;
+use elf::Elf;
 use uart::println;
 
 const MIB: usize = 1 << 20;
@@ -109,16 +111,24 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // under the kernel stack, and the UART, PLIC and test device blocks, which is everything the
     // kernel touches.
     unsafe { kernel_space.activate() };
+    let program = Elf::parse(user::PROGRAM, user::SEGMENT_RANGE)
+        .unwrap_or_else(|error| panic!("user program: {error}"));
     let processes = PROCESS_TEXTS.map(|text| {
-        process::Process::new(&kernel_space, &mut pages, text.as_bytes())
+        process::Process::new(&kernel_space, &mut pages, &program, text.as_bytes())
             .expect("free RAM holds the process")
     });
     // The scheduler's table grows on the heap, which locks `page::ALLOCATOR` to refill, and
     // `scheduler::run` never returns: a guard still alive there would keep the lock held forever.
     drop(pages);
     println!("paging on (Sv39, identity-mapped)");
+    println!(
+        "user program: entry {:#x}, stack top {:#x}",
+        program.entry(),
+        user::STACK_TOP
+    );
+    demonstrate_refused_elf();
     for (index, process) in processes.into_iter().enumerate() {
-        println!("created process {index}: {process}");
+        println!("created process {index}: satp {:#x}", process.satp());
         // SAFETY: `process` was built from `kernel_space`, which is active.
         unsafe { scheduler::SCHEDULER.lock().add(process) };
     }
@@ -147,6 +157,23 @@ fn demonstrate_pages(pages: &mut page::Allocator) {
         pages.free(second);
         pages.free(reused);
     }
+}
+
+fn demonstrate_refused_elf() {
+    // The headers without the segments they describe: the first one starts on the file's second
+    // page.
+    let truncated = user::PROGRAM
+        .get(..page::PAGE_SIZE)
+        .expect("the user program is longer than a page");
+    let Err(error) = Elf::parse(truncated, user::SEGMENT_RANGE) else {
+        panic!("a truncated ELF was accepted");
+    };
+    println!("refused a truncated ELF: {error}");
+    let first_page = user::SEGMENT_RANGE.start..user::SEGMENT_RANGE.start + page::PAGE_SIZE;
+    let Err(error) = Elf::parse(user::PROGRAM, first_page) else {
+        panic!("an ELF larger than its allowed addresses was accepted");
+    };
+    println!("refused an ELF larger than its allowed addresses: {error}");
 }
 
 fn demonstrate_heap() {
