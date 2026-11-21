@@ -10,8 +10,30 @@ const ENABLE: usize = 0x2000 + 0x80 * CONTEXT;
 const THRESHOLD: usize = 0x20_0000 + 0x1000 * CONTEXT;
 const CLAIM: usize = THRESHOLD + 4;
 const SIE_SEIE: usize = 1 << 9;
+const SOURCE_COUNT: u32 = 1024;
+const SOURCES_PER_ENABLE_WORD: u32 = 32;
 
-pub const UART_IRQ: u32 = 10;
+/// An interrupt source of the PLIC: 1 to 1023. Source 0 means "no interrupt".
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Source(NonZeroU32);
+
+impl Source {
+    pub const UART: Self = Self::new(10).unwrap();
+
+    pub const fn new(number: u32) -> Option<Self> {
+        if number >= SOURCE_COUNT {
+            return None;
+        }
+        match NonZeroU32::new(number) {
+            Some(number) => Some(Self(number)),
+            None => None,
+        }
+    }
+
+    pub const fn number(self) -> u32 {
+        self.0.get()
+    }
+}
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,18 +57,25 @@ fn write(offset: usize, value: u32) {
 /// `base` must be the address of the PLIC's MMIO block, and the block must be identity-mapped.
 pub unsafe fn init(base: usize) {
     BASE.store(base, Ordering::Relaxed);
-    // A source only interrupts if its priority is above the threshold; priority 0 means never.
-    write(PRIORITY_BASE + 4 * UART_IRQ as usize, 1);
-    write(ENABLE, 1 << UART_IRQ);
+    enable(Source::UART);
     write(THRESHOLD, 0);
     // SAFETY: kmain installs stvec before calling this, and trap_handler handles the external interrupt.
     unsafe { asm!("csrs sie, {}", in(reg) SIE_SEIE) };
 }
 
-pub fn claim() -> Option<NonZeroU32> {
-    NonZeroU32::new(read(CLAIM))
+/// Lets `source` interrupt this context. Call it after `init`.
+pub fn enable(source: Source) {
+    let number = source.number();
+    // A source only interrupts if its priority is above the threshold; priority 0 means never.
+    write(PRIORITY_BASE + 4 * number as usize, 1);
+    let word = ENABLE + 4 * (number / SOURCES_PER_ENABLE_WORD) as usize;
+    write(word, read(word) | 1 << (number % SOURCES_PER_ENABLE_WORD));
 }
 
-pub fn complete(irq: NonZeroU32) {
-    write(CLAIM, irq.get());
+pub fn claim() -> Option<Source> {
+    Source::new(read(CLAIM))
+}
+
+pub fn complete(source: Source) {
+    write(CLAIM, source.number());
 }

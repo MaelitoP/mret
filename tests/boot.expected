@@ -13,6 +13,9 @@ boxed 42 at 0x?
 freed the box, next box reuses 0x?
 vector of 100 squares at 0x?, sum 328350
 a request above one page fails
+virtio block device at 0x?: interrupt source 8, 4 sectors
+sector 1 holds: mret disk sector 1
+refused sector 4: sector 4 is outside the disk
 hello from process 0
 hello from process 1
 hello from process 0

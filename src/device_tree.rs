@@ -46,6 +46,12 @@ impl fmt::Display for Error {
     }
 }
 
+pub struct MmioDevice {
+    pub reg: Range<usize>,
+    /// The node's `interrupts`, a number that only means something to its interrupt controller.
+    pub interrupt: u32,
+}
+
 /// A flattened device tree, read in place.
 pub struct DeviceTree<'a> {
     structure: &'a [u8],
@@ -94,6 +100,23 @@ impl<'a> DeviceTree<'a> {
         self.find(|node| node.is_compatible(compatible))?
             .ok_or(Error::Missing(compatible))?
             .reg()
+    }
+
+    /// The first node whose `compatible` list holds `compatible` and whose `reg` `matches`
+    /// accepts. `interrupts` is only read on that node.
+    pub fn mmio_device(
+        &self,
+        compatible: &str,
+        mut matches: impl FnMut(&Range<usize>) -> bool,
+    ) -> Result<Option<MmioDevice>, Error> {
+        self.find(|node| Ok(node.is_compatible(compatible)? && matches(&node.reg()?)))?
+            .map(|node| {
+                Ok(MmioDevice {
+                    reg: node.reg()?,
+                    interrupt: node.interrupt()?,
+                })
+            })
+            .transpose()
     }
 
     /// The first `reg` entry of the first memory node.
@@ -174,6 +197,19 @@ impl<'a> Node<'a> {
         let size = take_cells(&mut reg, self.cells.size)?;
         let end = start.checked_add(size).ok_or(Error::Malformed)?;
         Ok(start..end)
+    }
+
+    /// `interrupts`, which must be one cell: the `#interrupt-cells` of the interrupt parent is
+    /// not looked up.
+    fn interrupt(&self) -> Result<u32, Error> {
+        let interrupts = self
+            .property("interrupts")?
+            .ok_or(Error::Missing("interrupts"))?;
+        match interrupts.len() {
+            CELL_SIZE => word(interrupts, 0),
+            len if len % CELL_SIZE != 0 => Err(Error::Malformed),
+            len => Err(Error::UnsupportedCells((len / CELL_SIZE) as u32)),
+        }
     }
 
     fn cell_count(&self, name: &str, default: u32) -> Result<u32, Error> {

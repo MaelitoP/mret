@@ -27,11 +27,11 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space and turns paging on, checks the embedded user program (`Elf::parse`, see "User mode"), creates two processes from it (`Process::new`, see "Processes") and hands them to the scheduler, shows two ELF files it refuses, demonstrates the kernel heap, arms the timer, sets up the PLIC, then switches to the first process's address space and drops to U-mode with `scheduler::run` (see "Scheduler"). From then on the kernel only runs in the trap handler, until the last process exits and the kernel powers QEMU off (see "System calls").
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space and turns paging on, checks the embedded user program (`Elf::parse`, see "User mode"), creates two processes from it (`Process::new`, see "Processes") and hands them to the scheduler, shows two ELF files it refuses, demonstrates the kernel heap, sets up the PLIC, sets up the block device and reads a sector from it (see "Block device"), arms the timer, then switches to the first process's address space and drops to U-mode with `scheduler::run` (see "Scheduler"). From then on the kernel only runs in the trap handler, until the last process exits and the kernel powers QEMU off (see "System calls").
 
 ## Device tree
 
-QEMU describes the machine in a flattened device tree, a blob it places in RAM and whose address it passes in `a1`. The kernel reads from it everything that depends on the machine: the RAM range, the timer frequency and the addresses of its three devices. What stays hardcoded is the link address of the kernel image (`ORIGIN` of `RAM` in `linker.ld`), and the UART's interrupt source and the PLIC context in `src/plic.rs`.
+QEMU describes the machine in a flattened device tree, a blob it places in RAM and whose address it passes in `a1`. The kernel reads from it everything that depends on the machine: the RAM range, the timer frequency, the addresses of its devices and the block device's interrupt source. What stays hardcoded is the link address of the kernel image (`ORIGIN` of `RAM` in `linker.ld`), and the UART's interrupt source and the PLIC context in `src/plic.rs`.
 
 The blob has a header of big-endian 32-bit words (magic `0xd00dfeed`, `totalsize`, the offset and size of the two blocks below, the version), then:
 
@@ -44,6 +44,7 @@ The blob has a header of big-endian 32-bit words (magic `0xd00dfeed`, `totalsize
 - `Nodes::next_node` returns the nodes one by one, parents first. A `Node` is a name, a depth and a position in the structure block: `Node::property` scans the node's properties for a name each time it is called.
 - `Node::reg` decodes the first entry of the node's `reg` property into an address range. The number of 32-bit cells of the address and of the size is given by the parent node's `#address-cells` and `#size-cells` (2 and 1 when the parent has none), so `Nodes` keeps the pair of every open node, in an array of 16 levels (QEMU virt nests 5). One or two cells are supported.
 - Three lookups, one pass over the tree each, built on `find`: `mmio(compatible)` returns the `reg` of the first node whose `compatible` list holds the string, `memory` the `reg` of the node with `device_type = "memory"`, and `timebase_frequency` the `timebase-frequency` of `/cpus`, which must not be 0.
+- `mmio_device(compatible, matches)`, also built on `find`, is for a device that appears several times, as the VirtIO slots do: it returns the first node whose `compatible` list holds the string and whose `reg` the `matches` closure accepts, as an `MmioDevice` (the node's `reg` and its `interrupts`), or `None`. `interrupts` is only read on the node that is kept, and must be one cell, which is what the PLIC's `#interrupt-cells` says: the parser does not follow `interrupt-parent` to check. The number is not validated here: `plic::Source::new` does that.
 
 The walk is a loop over an explicit array, not a recursion: it runs before paging is on, when a kernel stack overflow is silent.
 
@@ -56,20 +57,21 @@ The walk is a loop over an explicit array, not a recursion: it runs before pagin
 | `ram` | `/memory@80000000` | `device_type` is `memory` | `page::Allocator::new`, the identity mapping |
 | `timebase_frequency` | `/cpus` | name and depth | `timer::init` |
 | `plic` | `/soc/interrupt-controller@c000000` | `compatible` holds `riscv,plic0` | `plic::init`, the identity mapping |
+| `block_device` | one of `/soc/virtio_mmio@10001000` to `@10008000`, or `None` | `compatible` holds `virtio,mmio`, and the slot's registers say it is a block device | `virtio_block::init`, the identity mapping |
 | `device_tree` | | `dtb` and the header's `totalsize` | `page::Allocator::new`, which skips it |
 
-The order matters. Until `uart::init` runs there is no console: `uart::print` drops its output, and until `test_device::init` runs `test_device::power_off` writes nothing. So `probe` looks the UART up first and sets it up at once, then the test device, then the rest. An error before the UART is found (bad header, no `ns16550a` node) panics silently. A missing test device is printed, but nothing can power QEMU off. An error in a later lookup is printed and, under `boot-test`, powers QEMU off.
+The order matters. Until `uart::init` runs there is no console: `uart::print` drops its output, and until `test_device::init` runs `test_device::power_off` writes nothing. So `probe` looks the UART up first and sets it up at once, then the test device, then the rest. For the block device it reads two registers of each VirtIO slot until the first that holds one (`virtio_block::is_block_device`, see "Block device"): the tree lists the eight slots whether or not a device sits behind them. No block device is not an error. An error before the UART is found (bad header, no `ns16550a` node) panics silently. A missing test device is printed, but nothing can power QEMU off. An error in a later lookup is printed and, under `boot-test`, powers QEMU off.
 
-The parser cannot check that the tree describes the machine it runs on: a well-formed tree with a wrong `reg` makes a driver write to that address. That is why `uart::init`, `plic::init` and `test_device::init` are unsafe, and why `probe` requires a tree that describes this machine.
+The parser cannot check that the tree describes the machine it runs on: a well-formed tree with a wrong `reg` makes a driver write to that address. That is why `uart::init`, `plic::init`, `test_device::init`, `virtio_block::is_block_device` and `virtio_block::init` are unsafe, and why `probe` requires a tree that describes this machine.
 
-The trap handler cannot reach `kmain`'s stack, and the panic handler must not take a lock, so each driver keeps the one value it needs in an atomic of its own, written once by its `init`: the base address in `uart`, `plic` and `test_device`, the frequency in `timer`.
+The trap handler cannot reach `kmain`'s stack, and the panic handler must not take a lock, so each driver keeps the one value it needs in an atomic of its own, written once by its `init`: the base address in `uart`, `plic` and `test_device`, the frequency in `timer`. The block driver is the exception: its state is behind an `InterruptLock` (see "Block device"), and the panic handler does not use it.
 
 Not handled, because QEMU virt does not need it:
 
 - `ranges`: a child's `reg` is taken as a physical address. That is right under a bus whose `ranges` is empty, as `/soc` is.
 - Several memory nodes, or several entries in one `reg`: only the first entry of the first memory node is used.
 - The memory reservation block and `/reserved-memory`: the first is empty and the second absent. The only reserved range is the blob itself.
-- Interrupt numbers and PLIC contexts (`interrupts`, `interrupts-extended`), still constants in `src/plic.rs`.
+- The UART's interrupt number and the PLIC contexts (`interrupts-extended`), still constants in `src/plic.rs`, and `interrupt-parent` and `#interrupt-cells`: an `interrupts` of one cell is taken as a PLIC source.
 
 ## Traps
 
@@ -101,7 +103,7 @@ The frame is everything U-mode needs to resume, so the handler changes where a t
 `trap_handler` handles:
 
 - the supervisor timer interrupt: prints `tick`, re-arms the timer and switches to the next process (`Scheduler::switch`, see "Scheduler"). It panics if the interrupt was taken in S-mode: the frame would be the kernel's, not a process's;
-- the supervisor external interrupt: claims the source from the PLIC, runs its driver (`uart::handle_interrupt`), then completes it. See "External interrupts" below;
+- the supervisor external interrupt: claims the source from the PLIC, runs its driver (`uart::handle_interrupt` or `virtio_block::handle_interrupt`), then completes it. See "External interrupts" below;
 - breakpoints from S-mode: advances the frame's `sepc` past the `ebreak` (2 or 4 bytes, from the instruction's low bits). A breakpoint from U-mode panics, like every exception from the user program other than `ecall` (see "Invariants to keep in mind");
 - environment calls from U-mode (`scause` 8): panics unless `satp` holds the current process's root table (see "Processes"), advances the frame's `sepc` by 4, past the `ecall`, then runs the system call with `syscall::handle` (see "System calls"). `sepc` is advanced first because `yield` and `exit` replace the frame with the next process's.
 
@@ -241,14 +243,82 @@ mret uses the Sstc extension: S-mode writes the deadline to `stimecmp`, and the 
 
 ## External interrupts
 
-Devices do not interrupt the hart directly. Their lines go to the PLIC (platform-level interrupt controller), which raises the supervisor external interrupt (`sip.SEIP`) while an enabled source is pending. On QEMU virt the UART is source 10, and hart 0 has two PLIC contexts: 0 for M-mode, 1 for S-mode. mret only uses context 1.
+Devices do not interrupt the hart directly. Their lines go to the PLIC (platform-level interrupt controller), which raises the supervisor external interrupt (`sip.SEIP`) while an enabled source is pending. On QEMU virt the UART is source 10, the VirtIO slots are sources 1 to 8, and hart 0 has two PLIC contexts: 0 for M-mode, 1 for S-mode. mret only uses context 1.
 
 - `uart::init` records the UART's address and sets `IER` bit 0, so the UART asserts its line while the receive FIFO holds data.
-- `plic::init` records the PLIC's address, gives source 10 priority 1 (priority 0 means "never interrupt"), enables it for context 1, sets the context's threshold to 0 and enables `sie.SEIE`.
-- In the trap handler, `plic::claim` reads the claim register: it returns the pending source and masks it until `plic::complete` writes the same number back. A claim of 0 means nothing is pending and is ignored. Any source other than the UART panics, since no other is enabled.
+- A source is a `plic::Source`, a number from 1 to 1023: `Source::new` refuses anything else, so a number read from the device tree cannot index outside the PLIC's registers. `Source::UART` is the constant 10.
+- `plic::enable(source)` gives the source priority 1 (priority 0 means "never interrupt") and sets its bit in context 1's enable words, 32 sources per word.
+- `plic::init` records the PLIC's address, enables the UART's source, sets the context's threshold to 0 and enables `sie.SEIE`. `virtio_block::init` enables the disk's source later.
+- `trap::external_interrupt` calls `plic::claim`, which reads the claim register: it returns the pending source and masks it until `plic::complete` writes the same number back. A claim of 0 means nothing is pending and is ignored. The UART's source runs `uart::handle_interrupt`, the one `virtio_block::interrupt_source` returns runs `virtio_block::handle_interrupt`, and any other panics, since no other is enabled.
 - `uart::handle_interrupt` reads bytes until the FIFO is empty and echoes each one. The line is level-triggered, so leaving a byte in the FIFO would re-raise the interrupt right after `complete`.
 
 The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n`, and Backspace (`0x7f` or `0x08`) as `\b \b`, which erases the previous character on the terminal. There is no input buffer yet, so the kernel sends the erase even when nothing was typed; the terminal stops at column 0, and kernel output always ends its line, so only the current line can be erased.
+
+`external_interrupt` runs in two ways. While U-mode runs, the interrupt is a trap and `trap_handler` calls it. Kernel code that must wait for a device calls `trap::wait_for_interrupt` instead: a `wfi`, then `external_interrupt`. `sstatus.SIE` is clear in the kernel, so the interrupt is never taken as a trap there, but `wfi` resumes as soon as an interrupt enabled in `sie` is pending, whatever `SIE` holds, and the claim then finds the source. The line stays pending until it is claimed, so an interrupt raised between the caller's last check and the `wfi` is not lost. The function may return without having handled anything (`wfi` may resume for no reason, or for the timer once it is armed, in which case the caller's loop spins until the device answers): the caller loops on its own condition.
+
+## Block device
+
+`src/virtio_block.rs` drives one VirtIO block device, QEMU's `virtio-blk-device`, through the MMIO transport, and reads one sector at a time. It follows the VirtIO 1.x specification.
+
+### Finding it
+
+QEMU virt has eight VirtIO MMIO slots of 4 KiB, from `0x1000_1000`, all in the device tree as `virtio,mmio` nodes whether or not a device is plugged in. `probe` walks them with `DeviceTree::mmio_device` and keeps the first one for which `virtio_block::is_block_device` holds: the magic register reads `virt` and the device id is 2 (an empty slot has id 0). QEMU plugs a single device into the last slot, `0x1000_8000`, source 8, which is why the interrupt source is read from the tree. With no disk, `Platform::block_device` is `None`, `kmain` prints `no virtio block device` and the boot goes on.
+
+The transport has two versions, and the driver only speaks the modern one (version 2): `.cargo/config.toml` runs QEMU with `-global virtio-mmio.force-legacy=false`, since QEMU's default is still the legacy one. Legacy wants the three parts of a queue contiguous, at offsets it fixes, across more than one page, which `page::Allocator` cannot provide; modern takes three independent addresses. A legacy device is refused with `UnsupportedVersion`.
+
+### Setting it up
+
+`virtio_block::init` runs once, from `kmain`, after paging is on and `plic::init` has run. It returns the disk's size in sectors, or an `Error`, which `kmain` prints before going on without a disk. The sequence is the specification's:
+
+1. the version register must read 2;
+2. reset: write 0 to the status register and read it back until it is 0;
+3. set `ACKNOWLEDGE`, then `DRIVER`;
+4. features: the device must offer `VIRTIO_F_VERSION_1` (bit 32), and the driver accepts that bit and nothing else, so no indirect descriptors, no event indexes, no packed ring. The drive is read-only, but `VIRTIO_BLK_F_RO` need not be accepted by a driver that never writes;
+5. set `FEATURES_OK` and read the status back: the device clears the bit when it refuses the set;
+6. queue 0: it must not be ready already and must allow 8 entries (`QueueNumMax`). The driver allocates the queue's page and the request's page, writes the descriptors, the queue size and the three addresses, and sets `QueueReady`;
+7. set `DRIVER_OK`.
+
+A version other than 2 is refused before the device is touched. On an error after the reset the driver adds `FAILED` to the status. Then it reads the capacity from the configuration space, in two 32-bit halves, again if `ConfigGeneration` changed between them, enables the device's source in the PLIC and stores the `Device` in the global `DEVICE`.
+
+### The queue and the request
+
+The driver and the device share memory. The driver gives the device physical addresses, which the identity mapping makes equal to the kernel's pointers. Two pages from `page::ALLOCATOR`, never freed:
+
+| Page | Holds |
+|------|-------|
+| `Queue` | the descriptor table (8 descriptors of 16 bytes: address, length, flags, next), the available ring (flags, index, 8 descriptor numbers), the used ring (flags, index, 8 pairs of descriptor number and length) |
+| `Request` | the header (type, reserved, sector: 16 bytes), the sector's 512 bytes, the status byte |
+
+The driver has one request in flight at most, so the descriptors never change: `write_descriptors` chains descriptor 0 (the header, which the device reads), 1 (the data) and 2 (the status byte), both of which the device writes. Descriptors 3 to 7 are unused.
+
+`read_sector(sector, buffer)`:
+
+1. refuses a sector at or past the capacity (`SectorOutOfRange`);
+2. writes the type (0, a read) and the sector to the header, puts descriptor 0 in the next slot of the available ring, then increments the ring's index, and writes the queue's number to `QueueNotify`. Two barriers keep the order the specification asks for: a `fence` between the ring entry and the index, and a `fence w, o` between the index, a store to memory, and the notification, a store to a device;
+3. waits: until `Device::completion` holds a result, it calls `trap::wait_for_interrupt` (see "External interrupts");
+4. copies the 512 bytes out of the request page into `buffer`, or returns the error.
+
+`handle_interrupt` is the other half, and the only code that reads what the device wrote in the queue. It reads `InterruptStatus` and writes it to `InterruptACK`, which lowers the device's line before `plic::complete`. If the status register holds `DEVICE_NEEDS_RESET`, the device found a request it could not make sense of and will answer nothing: the completion is `NeedsReset`, and every later read fails the same way, since `read_sector` tests the bit before it submits. Otherwise, if the used ring's index moved, the request is over: the status byte makes the completion `Ok` or `RequestFailed`. That turns a bug in the driver's own descriptors into a message instead of a wait that never ends.
+
+The read completes through the interrupt, not by polling: nothing looks at the used ring until the PLIC claim returns the disk's source. Without the interrupt (the source not enabled, say), `read_sector` never returns.
+
+`read_sector` is synchronous: it returns when the device has answered. That is what one kernel stack allows (see "Scheduler"), and it works from `kmain` and from a system call alike, since neither sets `sstatus.SIE`. A process that sleeps until its request completes comes with a kernel stack per process.
+
+### Unsafe code and shared memory
+
+The device writes the two pages behind the compiler's back. The driver never makes a reference or a slice into them: `Queue`, `Request` and their parts are `#[repr(C)]` types used for their layout only, reached through raw pointers (`&raw mut (*queue).available.index`) with volatile reads and writes. The fields are in the device's byte order, little-endian, which is the hart's. `read_sector` copies the data into the caller's buffer once the device is done, so no caller holds memory the device writes.
+
+The registers are behind `Registers`, whose `read` and `write` are safe: one only exists for a slot that the caller of the unsafe `is_block_device` or `init` vouched for.
+
+The state is `DEVICE`, an `InterruptLock<Option<Device>>`: the registers, the interrupt source, the two pages, the capacity, the driver's copies of the two ring indexes, and `completion`. It is the innermost lock, nothing is locked while it is held, and it is never held across a wait: `read_sector` locks to submit, unlocks, and locks again after each interrupt, and `handle_interrupt` and `interrupt_source` lock from `external_interrupt`.
+
+### The disk image
+
+`build.rs` writes `target/disk.img`: 4 sectors, each starting with the line `mret disk sector N` and zero-filled after it. `kmain` reads sector 1, not sector 0, which a driver that ignored the sector number would return, and prints its first line. It then asks for sector 4, the first one past the end, and prints the refusal. The runner in `.cargo/config.toml` attaches the image read-only (`-drive file=target/disk.img,...,readonly=on` and `-device virtio-blk-device`), so `cargo run` and the boot test use the same disk and neither can change it. The path is relative: `cargo run` must be started from the repository root, as `tests/boot.py` does.
+
+`build.rs` only writes the image when its content differs, and names it in `rerun-if-changed`, so a deleted image comes back on the next build. Writing outside `OUT_DIR` is what a build script should not do; it is done here because the runner is a fixed command line that cannot know `OUT_DIR`.
+
+Not there yet: writes, more than one request in flight, a block cache, a timeout (a device that never answers hangs the kernel), the other VirtIO device types, the legacy and PCI transports.
 
 ## Memory map
 
@@ -260,6 +330,7 @@ The device addresses, the end of RAM and the place of the device tree come from 
 | `0x0010_0000` | Test device (MMIO, 4 KiB): writing `0x5555` or `0x3333` powers QEMU off |
 | `0x0c00_0000` | PLIC (MMIO, 6 MiB) |
 | `0x1000_0000` | NS16550A UART (MMIO, 256 bytes) |
+| `0x1000_1000` | Eight VirtIO MMIO slots of 4 KiB each, up to `0x1000_8000`, where the disk is |
 | `0x8000_0000` | Start of RAM; `_start` lives here, the address the kernel is linked at |
 | | `.text`, `.rodata`, `.data`, `.bss`, in that order; `.rodata` and `.data` start on a page boundary |
 | | `.trap_stack`: 16 KiB, grows down from `_trap_stack_top`; traps taken from S-mode run here |
@@ -296,7 +367,7 @@ The free lists sit behind their own `InterruptLock`. `alloc` takes it first and,
 
 ## Locking
 
-`InterruptLock<T>` (`src/lock.rs`) wraps a value that both `kmain` and the trap handler use, as `scheduler::SCHEDULER` is. It stores the value and a `held` flag.
+`InterruptLock<T>` (`src/lock.rs`) wraps a value that both `kmain` and the trap handler use, as `scheduler::SCHEDULER` and the block driver's `DEVICE` are. It stores the value and a `held` flag.
 
 - `lock` clears `sstatus.SIE` with one `csrrci`, which also returns the previous value, then sets `held`. It returns a guard that dereferences to the value.
 - Dropping the guard clears `held`, then sets `sstatus.SIE` again only if it was set when the lock was taken. The kernel never sets `SIE` today, so no guard ever enables interrupts.
@@ -331,6 +402,7 @@ A range that crosses a page boundary is checked page by page, as it is copied, s
 | `platform.uart` (one page) | read, write |
 | `platform.plic` (6 MiB) | read, write |
 | `platform.test_device` (one page) | read, write |
+| `platform.block_device`, when there is one (one page) | read, write |
 
 A device's range need not start or end on a page boundary: the mapping covers every page it touches. Mapping 128 MiB in 4 KiB pages takes 64 last-level tables, about 70 pages of tables in total; the count grows with the RAM size.
 
@@ -345,9 +417,9 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | File | Role |
 |------|------|
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
-| `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), `PROCESS_TEXTS`, the page, refused ELF and heap demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
-| `src/device_tree.rs` | Flattened device tree parser: `DeviceTree`, its `mmio` / `memory` / `timebase_frequency` lookups, `Nodes`, `Node::property` / `reg`, `Error` |
-| `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame` (the registers and `sepc`; `at_entry` builds the one a program starts from; `a0`, `a1`, `a7`, `set_a0` for system calls), `trap_handler`, cause names, `enter_user`, `disable_interrupts` |
+| `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), `PROCESS_TEXTS`, the page, refused ELF, heap and block device demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
+| `src/device_tree.rs` | Flattened device tree parser: `DeviceTree`, its `mmio` / `memory` / `timebase_frequency` lookups, `mmio_device` and `MmioDevice` (the first node of a kind that a closure accepts, with its interrupt), `Nodes`, `Node::property` / `reg`, `Error` |
+| `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame` (the registers and `sepc`; `at_entry` builds the one a program starts from; `a0`, `a1`, `a7`, `set_a0` for system calls), `trap_handler`, `wait_for_interrupt` (how kernel code waits for a device), cause names, `enter_user`, `disable_interrupts` |
 | `src/syscall.rs` | System calls: `handle` (the dispatch on `a7`), `write`, `exit` |
 | `src/elf.rs` | ELF64 parser: `Elf::parse` (every check on an untrusted executable), `Elf::entry` / `segments`, `Segment`, `Error` |
 | `src/lock.rs` | `InterruptLock`: a value reached with interrupts masked, one holder at a time |
@@ -358,18 +430,19 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `src/scheduler.rs` | `Scheduler`: the processes and the current one; `add`, `switch` (round-robin, on the timer interrupt and on `yield`), `exit_current` and `NoProcessLeft`, the global `SCHEDULER`, and `run` (drops to U-mode in the first process) |
 | `src/user.rs` | `PROGRAM` (the embedded ELF file), `SEGMENT_RANGE` and `STACK_TOP` (where a program's segments and its stack go), and `load`, which maps an `Elf`'s segments and a stack page into a process's address space and copies its text to the top of the stack |
 | `src/timer.rs` | Supervisor timer: `init` (records the frequency, closes the counters to U-mode), `arm` (programs `stimecmp`) |
-| `src/plic.rs` | PLIC driver for hart 0's S-mode context: `init`, `claim`, `complete` |
+| `src/plic.rs` | PLIC driver for hart 0's S-mode context: `Source` (a valid source number), `init`, `enable`, `claim`, `complete` |
+| `src/virtio_block.rs` | VirtIO block driver, modern MMIO transport: `is_block_device`, `init` (negotiation, the queue), `read_sector` (synchronous), `handle_interrupt`, `interrupt_source`, `Error`, `SECTOR_SIZE` |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!`, `print_bytes` (bytes that need not be UTF-8), `handle_interrupt` (echoes received bytes) |
 | `src/test_device.rs` | QEMU's test device: `init`, and `power_off`, which ends the emulation with an exit code |
-| `tests/boot.py` | Boot test: runs the kernel under QEMU, checks the console output and the exit code |
+| `tests/boot.py` | Boot test: runs the kernel under QEMU, checks the console output and the exit code; `--no-disk` runs it without the disk |
 | `tests/boot.expected` | Console output the boot test expects, with every hexadecimal value masked as `0x?` |
 | `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_trap_stack_top` / `_stack_guard_*` / `_stack_top` / `_free_ram_start` symbols |
-| `build.rs` | Passes `linker.ld` to the linker, builds the `user` crate and passes the path of its ELF file to the kernel (`USER_ELF`) |
+| `build.rs` | Passes `linker.ld` to the linker, builds the `user` crate and passes the path of its ELF file to the kernel (`USER_ELF`), writes the disk image `target/disk.img` |
 | `abi/src/lib.rs` | The `abi` crate, shared by the kernel and the user program: the system call numbers (`WRITE`, `YIELD`, `EXIT`, and `UNASSIGNED`) and `Error` |
 | `user/src/main.rs` | The user program (writes its text and yields twice, checks that four bad system calls fail, exits) and its `ecall` wrappers |
 | `user/linker.ld` | The user program's layout: linked at `0x4000_0000`, one page-aligned zone per permission |
 | `user/build.rs` | Passes `user/linker.ld` to the linker and strips the symbols and debug sections |
-| `.cargo/config.toml` | Default target, QEMU runner, `cargo qemu-gdb` alias |
+| `.cargo/config.toml` | Default target, QEMU runner (the machine, the modern VirtIO transport, the disk), `cargo qemu-gdb` alias |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, the components (`clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustfmt`) |
 | `.github/workflows/ci.yml` | CI: format, lint and build checks, then the boot test, on every push and pull request |
 
@@ -381,11 +454,13 @@ The repository is a Cargo workspace of three packages: the kernel at the root, `
 
 The root package is the workspace's default member, so `cargo build`, `cargo run` and `cargo clippy` act on the kernel (and build the user program through `build.rs`). `cargo fmt` formats the three packages; linting `user` needs `cargo clippy --workspace`.
 
-`cargo run` hands the kernel's ELF to `qemu-system-riscv64 -kernel`, which loads it at its link addresses.
+`build.rs` also writes the disk image, `target/disk.img` (see "Block device").
+
+`cargo run` hands the kernel's ELF to `qemu-system-riscv64 -kernel`, which loads it at its link addresses, with the disk image attached as a VirtIO block device.
 
 ## Boot test
 
-`python3 tests/boot.py` boots the debug build in QEMU and fails unless the console output and the exit code are the expected ones; `python3 tests/boot.py --release` does the same for the release build. Any argument is passed to `cargo run`. The boot test takes no trap from S-mode, so it does not exercise the trap stack or the guard page.
+`python3 tests/boot.py` boots the debug build in QEMU and fails unless the console output and the exit code are the expected ones; `python3 tests/boot.py --release` does the same for the release build. Any other argument is passed to `cargo run`. The boot test takes no trap from S-mode, so it does not exercise the trap stack or the guard page.
 
 The kernel stops by itself when the last process exits: `exit` powers off with success through QEMU's test device (`src/test_device.rs`, one 32-bit register at the address the device tree gives, `0x10_0000`). Writing `0x5555` makes QEMU exit with status 0. A panic must end the run too, so the script builds the kernel with the `boot-test` Cargo feature, under which the panic handler powers off with failure after printing the message: writing `0x3333 | 1 << 16` makes QEMU exit with status 1. Without the feature a panic leaves the hart halted, where GDB can inspect it. The call site tests `cfg!(feature = "boot-test")`, not `#[cfg]`, so the default build that CI lints still compiles it.
 
@@ -396,6 +471,10 @@ The script then checks three things:
 - that QEMU exits within 120 seconds, build included. After that the script kills QEMU and fails.
 
 No `tick` appears in the expected output. The processes take turns through `yield`, not the timer, and the last one exits before the first timer interrupt, which comes one second of guest time after `timer::init`. The script runs QEMU with `-icount shift=10`, which advances guest time by 1024 ns per executed instruction instead of following the host clock, so that holds however slow the host is. The debug build, which runs the most kernel instructions, powers off about 0.24 second of guest time after `timer::init`, the release build about 0.02 second: a margin of about 0.76 second, some 740 000 instructions, before a `tick` would land in the output. The boot test does not exercise the switch on the timer interrupt.
+
+The expected output holds the two lines of the block device: its interrupt source and its 4 sectors, the text of sector 1, which only a read that went through the queue and its interrupt can produce, and the refusal of sector 4. The read happens before `timer::init`, so it does not eat into the margin above.
+
+`python3 tests/boot.py --no-disk` boots without the disk: it replaces the runner, through the `CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUNNER` environment variable, with the same QEMU command minus the disk (the command is written twice, in `.cargo/config.toml` and in the script). The output is compared with `tests/boot.expected` in which the block device's lines are replaced by the line `no virtio block device`, so there is one expected file, and the run without a disk must print everything else unchanged. It takes the same other arguments.
 
 When the expected output changes, edit `tests/boot.expected` by hand.
 
@@ -411,6 +490,7 @@ When the expected output changes, edit `tests/boot.expected` by hand.
 6. `apt-get update`, then `apt-get install qemu-system-riscv`, which provides `qemu-system-riscv64` (QEMU 10.2)
 7. `python3 tests/boot.py`
 8. `python3 tests/boot.py --release`
+9. `python3 tests/boot.py --no-disk`
 
 The runner is pinned instead of `ubuntu-latest` so that neither the package name nor the QEMU version changes when the label moves to another Ubuntu release: on 24.04, `qemu-system-riscv64` is in `qemu-system-misc` (QEMU 8.2). The install skips the recommended packages (disk tools, display modules, UEFI and PXE firmware), which a `-nographic`, `-bios none` boot does not use.
 
@@ -425,8 +505,8 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - A process that waits inside the kernel cannot be switched out: there is one kernel stack, and `Scheduler::switch` only copies the frame of a trap from U-mode (see "Scheduler"). The timer arm of `trap_handler` panics on an interrupt taken in S-mode for that reason.
 - `trap::enter_user` runs `fence.i` once, after `kmain` has loaded the program into both processes: `user::load` writes the code through the pages' physical addresses, and no process has run yet. A program loaded later (`exec`) needs its own `fence.i` before U-mode runs it.
 - There is no console until `probe` finds the UART in the device tree: a print before that is dropped, and a panic before that halts without a message (and, under `boot-test`, without a power-off, so the boot test fails on its timeout with an empty output). Break on the panic handler with GDB to read the message.
-- The device tree blob is only read by `probe`, before paging is on, and `Platform` holds values, not references into the blob. The page allocator still never hands out the blob's pages: later steps will read the tree again (interrupt numbers, other harts, VirtIO devices).
-- A driver's base address is 0 until its `init` runs. `uart::print` and `test_device::power_off` test it, because the panic handler can run before `probe` is done. `plic` and `timer` do not: `plic::claim` and `timer::arm` only run in the trap handler, on an interrupt their own `init` enables.
+- The device tree blob is only read by `probe`, before paging is on, and `Platform` holds values, not references into the blob. The page allocator still never hands out the blob's pages: later steps will read the tree again (other harts, the UART's interrupt number).
+- A driver's base address is 0 until its `init` runs. `uart::print` and `test_device::power_off` test it, because the panic handler can run before `probe` is done. `plic` and `timer` do not: `timer::arm` only runs in the trap handler, on an interrupt its own `init` enables, and `plic::claim` and `plic::enable` run from `external_interrupt` (in the trap handler or under `trap::wait_for_interrupt`) and from `virtio_block::init`, always after `plic::init`.
 - QEMU does not stop the hart inside the write that powers it off: it records a shutdown request, and the hart may run a little longer. `test_device::power_off` never returns, and its callers run with interrupts masked (the trap handler and the panic handler), so nothing reaches the console after the write.
 - The permission zones rely on `linker.ld` starting `.rodata` and `.data` on a page boundary. A section placed between them inherits the zone it lands in.
 - Page tables are never freed and mappings never removed. Removing or changing a mapping on a live address space will need an `sfence.vma`.
@@ -442,11 +522,14 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - `user/linker.ld` gives the program's address as a number, which must be inside `user::SEGMENT_RANGE`. If it is not, `Elf::parse` refuses the program and `kmain` panics with `segment outside the allowed addresses`.
 - The system call ABI is the `abi` crate: a change there rebuilds the kernel and the user program together. A program read from disk later will have been built against some version of it. A system call with a bad number or a bad address is not an exception: it returns an error to the process.
 - The boot test relies on the processes exiting before the first timer tick, with a margin of about 0.76 second of guest time in the debug build (see "Boot test"). A longer user program, or a slower kernel path, can bring a `tick` into the output.
-- `sstatus.SIE` is never set, so interrupts only land while U-mode runs, never in kernel code. `trap_entry` saves only integer registers. That is safe because `mstatus.FS` is Off after reset: a floating-point instruction would trap as illegal instead of corrupting state.
+- `sstatus.SIE` is never set, so interrupts only trap while U-mode runs, never in kernel code. Kernel code that waits for a device handles its interrupt without a trap, with `trap::wait_for_interrupt`: `uart::handle_interrupt` and `virtio_block::handle_interrupt` can therefore run from `kmain`, or later from a system call, and must not rely on a trap frame. `trap_entry` saves only integer registers. That is safe because `mstatus.FS` is Off after reset: a floating-point instruction would trap as illegal instead of corrupting state.
 - The UART has no lock. Every print happens with `sstatus.SIE` clear, in `kmain` or in the trap handler, so no line is interrupted by another. The panic handler still calls `trap::disable_interrupts` before printing, so that it stays correct if kernel code later runs with interrupts on. It also clears `sie`: `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and the unarmed timer stays pending, so `halt` would otherwise spin at full speed.
 - An `InterruptLock` guard must be dropped before `trap::enter_user`, which never returns: the lock would stay held and the first `lock` in the trap handler would panic. `kmain` drops its `page::ALLOCATOR` guard before `scheduler::run` for that reason, and `scheduler::run` takes the `scheduler::SCHEDULER` guard for one statement only. The same holds for the `sret` at the end of `trap_entry`: `trap_handler` drops every guard before it returns.
 - The panic handler must not take an `InterruptLock`. A panic can start while one is held, and no guard is dropped after it (the target aborts on panic, and the handler never returns), so the lock stays held. Nothing runs afterwards, so that is harmless as long as the handler only prints.
-- `InterruptLock` guards must be dropped in the reverse order of their locks, which scoping does by default. There is no nesting count: with interrupts on, dropping the outer guard first would enable them while the inner lock is still held. Three locks exist, `page::ALLOCATOR`, the heap's and `scheduler::SCHEDULER`. The nesting is always in the same order: `scheduler::SCHEDULER` (in `Scheduler::add`, when the `Vec` grows), then the heap's lock, then `page::ALLOCATOR` (in `Heap::alloc`). System calls take `scheduler::SCHEDULER` alone; `exit` still holds it when it powers off, which is harmless because `power_off` never returns.
+- `InterruptLock` guards must be dropped in the reverse order of their locks, which scoping does by default. There is no nesting count: with interrupts on, dropping the outer guard first would enable them while the inner lock is still held. Four locks exist, `page::ALLOCATOR`, the heap's, `scheduler::SCHEDULER` and the block driver's `DEVICE`, which is the innermost: nothing is locked while it is held (`virtio_block::init` takes `page::ALLOCATOR` for its two pages and releases it before it takes `DEVICE`). The nesting is always in the same order: `scheduler::SCHEDULER` (in `Scheduler::add`, when the `Vec` grows), then the heap's lock, then `page::ALLOCATOR` (in `Heap::alloc`). System calls take `scheduler::SCHEDULER` alone; `exit` still holds it when it powers off, which is harmless because `power_off` never returns.
+- `virtio_block::read_sector` waits by handling interrupts, so its caller must not hold a lock that an interrupt handler takes (`DEVICE` itself), and it must not be called from `virtio_block::handle_interrupt`. A caller that holds `scheduler::SCHEDULER`, as a system call may, is fine: no external interrupt handler takes it.
+- The memory shared with the block device (`Queue`, `Request`) is never behind a reference: the device writes it at any time between a notification and its interrupt. Raw pointers and volatile accesses only.
+- The disk image is one file, `target/disk.img`, shared by the debug and release builds and written by whichever `build.rs` ran last. That is right while its content does not depend on the build. An image that holds the user program (roadmap C) differs between the two: it then belongs next to the kernel's ELF file, one per profile, and the runner must become a script that finds it from the kernel's path.
 - Nothing may allocate from the heap (`Box`, `Vec`) while holding the `page::ALLOCATOR` guard: a refill would lock `page::ALLOCATOR` a second time and panic. `kmain` adds the processes to the scheduler and runs its heap demonstration after dropping the guard for that reason.
 - The panic handler must not allocate, for the same reason it must not take an `InterruptLock`: a panic can start inside the heap, with its lock held. It formats the message straight to the UART, with no `format!` and no `String`.
 - The trap handler does not use the heap yet: `Scheduler::switch`, `Scheduler::exit_current` and the system calls do not allocate (`write` copies into a buffer on the kernel stack, and an exited process's slot stays in the `Vec`). It could: interrupts only land while U-mode runs, so only an exception raised inside the heap can find its lock held, and every exception but an S-mode breakpoint panics.
@@ -483,7 +566,7 @@ B. Processes (Marz 6–8):
 
 C. Storage (Marz 9–11):
 
-- [ ] VirtIO block driver (MMIO transport, virtqueue, PLIC interrupt)
+- [x] VirtIO block driver (MMIO transport, virtqueue, PLIC interrupt)
 - [ ] Read-only filesystem
 - [ ] `exec` from disk
 

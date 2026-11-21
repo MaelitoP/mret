@@ -150,7 +150,11 @@ impl AddressSpace {
             stack_guard_end..platform.ram.end,
             Permissions::ReadWrite,
         )?;
-        for mmio in [&platform.uart, &platform.plic, &platform.test_device] {
+        let block_device = platform.block_device.as_ref().map(|device| &device.reg);
+        for mmio in [&platform.uart, &platform.plic, &platform.test_device]
+            .into_iter()
+            .chain(block_device)
+        {
             space.identity_map(pages, mmio.clone(), Permissions::ReadWrite)?;
         }
         Ok(space)

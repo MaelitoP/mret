@@ -1,6 +1,11 @@
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const DISK_IMAGE: &str = "target/disk.img";
+const DISK_SECTOR_SIZE: usize = 512;
+const DISK_SECTOR_COUNT: usize = 4;
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -12,6 +17,25 @@ fn main() {
         "cargo::rustc-env=USER_ELF={}",
         build_user_program().display()
     );
+    write_disk_image();
+}
+
+fn write_disk_image() {
+    // Also runs the script again when the image is missing.
+    println!("cargo::rerun-if-changed={DISK_IMAGE}");
+    let mut image = Vec::new();
+    for sector in 0..DISK_SECTOR_COUNT {
+        let mut bytes = format!("mret disk sector {sector}\n").into_bytes();
+        bytes.resize(DISK_SECTOR_SIZE, 0);
+        image.extend(bytes);
+    }
+    // Writing an image that is already right would make it newer than this run, and cargo would
+    // run the script again on every build.
+    if fs::read(DISK_IMAGE).is_ok_and(|current| current == image) {
+        return;
+    }
+    fs::create_dir_all(Path::new(DISK_IMAGE).parent().unwrap()).unwrap();
+    fs::write(DISK_IMAGE, image).unwrap();
 }
 
 fn build_user_program() -> PathBuf {

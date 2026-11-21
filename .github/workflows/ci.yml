@@ -15,3 +15,4 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends qemu-system-riscv
       - run: python3 tests/boot.py
       - run: python3 tests/boot.py --release
+      - run: python3 tests/boot.py --no-disk

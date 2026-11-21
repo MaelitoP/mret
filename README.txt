@@ -15,18 +15,21 @@ The kernel prints:
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000: RAM 0x80000000..0x88000000 (128 MiB), timebase 10000000 Hz
     uart at 0x10000000, plic at 0xc000000, test device at 0x100000
-    allocated pages at 0x80030000 and 0x80031000
-    freed 0x80030000, next allocation reuses 0x80030000
+    allocated pages at 0x80037000 and 0x80038000
+    freed 0x80037000, next allocation reuses 0x80037000
     paging on (Sv39, identity-mapped)
     user program: entry 0x400001fc, stack top 0x7ffff000
     refused a truncated ELF: a header or a segment is outside the file
     refused an ELF larger than its allowed addresses: segment outside the allowed addresses
-    created process 0: satp 0x8000000000080078
-    created process 1: satp 0x8000000000080081
-    boxed 42 at 0x8008b000
-    freed the box, next box reuses 0x8008b000
-    vector of 100 squares at 0x80091000, sum 328350
+    created process 0: satp 0x800000000008007f
+    created process 1: satp 0x8000000000080088
+    boxed 42 at 0x80092000
+    freed the box, next box reuses 0x80092000
+    vector of 100 squares at 0x80098000, sum 328350
     a request above one page fails
+    virtio block device at 0x10008000: interrupt source 8, 4 sectors
+    sector 1 holds: mret disk sector 1
+    refused sector 4: sector 4 is outside the disk
     hello from process 0
     hello from process 1
     hello from process 0
@@ -43,7 +46,7 @@ The kernel prints:
     process 1 exited with status 0
     no process left
 
-The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. The user program is a separate executable (the user crate), built with the kernel and embedded in its image as an ELF file. The kernel checks the file before it maps anything, and shows two files it refuses: one cut short, and one with a segment above the addresses it is allowed. After that come two processes that run the program, each in its own address space, and ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist: the kernel refuses all four and says so, and the process checks that it got the errors before it exits. When the last process exits, the kernel powers QEMU off.
+The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. The user program is a separate executable (the user crate), built with the kernel and embedded in its image as an ELF file. The kernel checks the file before it maps anything, and shows two files it refuses: one cut short, and one with a segment above the addresses it is allowed. QEMU runs with a small disk image, which the build writes to target/disk.img, attached as a VirtIO block device: the kernel finds it in the device tree, reads one sector through the device's queue and its interrupt, and refuses to read a sector past the end of the disk. The image's path is relative: run cargo from the top of the repository. After that come two processes that run the program, each in its own address space, and ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist: the kernel refuses all four and says so, and the process checks that it got the errors before it exits. When the last process exits, the kernel powers QEMU off.
 
 To stop QEMU before that, press Ctrl-A, then X.
 

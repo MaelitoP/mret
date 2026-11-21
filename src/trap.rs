@@ -7,6 +7,7 @@ use crate::scheduler;
 use crate::syscall;
 use crate::timer;
 use crate::uart::{self, println};
+use crate::virtio_block;
 
 const SCAUSE_INTERRUPT: usize = 1 << 63;
 const SUPERVISOR_TIMER_INTERRUPT: usize = SCAUSE_INTERRUPT | 5;
@@ -201,13 +202,25 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     }
 }
 
+/// Waits for an interrupt with `sstatus.SIE` clear, then claims and handles a pending external
+/// one. It may return having handled nothing: the caller loops on its own condition.
+pub fn wait_for_interrupt() {
+    // SAFETY: `wfi` only stalls the hart, and it resumes on a pending interrupt enabled in `sie`
+    // whatever `sstatus.SIE` holds.
+    unsafe { asm!("wfi", options(nomem, nostack)) };
+    external_interrupt();
+}
+
 fn external_interrupt() {
-    let Some(irq) = plic::claim() else { return };
-    match irq.get() {
-        plic::UART_IRQ => uart::handle_interrupt(),
-        other => panic!("unexpected PLIC source {other}"),
+    let Some(source) = plic::claim() else { return };
+    match source {
+        plic::Source::UART => uart::handle_interrupt(),
+        source if virtio_block::interrupt_source() == Some(source) => {
+            virtio_block::handle_interrupt()
+        }
+        source => panic!("unexpected PLIC source {}", source.number()),
     }
-    plic::complete(irq);
+    plic::complete(source);
 }
 
 fn instruction_len(addr: usize) -> usize {

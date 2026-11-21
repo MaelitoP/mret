@@ -19,17 +19,20 @@ mod timer;
 mod trap;
 mod uart;
 mod user;
+mod virtio_block;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::ops::Range;
 use core::panic::PanicInfo;
-use device_tree::DeviceTree;
+use device_tree::{DeviceTree, MmioDevice};
 use elf::Elf;
 use uart::println;
 
 const MIB: usize = 1 << 20;
+// Not sector 0: a driver that ignores the sector number would read that one.
+const DEMONSTRATION_SECTOR: u64 = 1;
 // One process per entry, which writes it.
 const PROCESS_TEXTS: [&str; 2] = ["hello from process 0\n", "hello from process 1\n"];
 
@@ -45,6 +48,7 @@ struct Platform {
     uart: Range<usize>,
     plic: Range<usize>,
     test_device: Range<usize>,
+    block_device: Option<MmioDevice>,
     device_tree: Range<usize>,
 }
 
@@ -64,12 +68,19 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
     let test_device = tree.mmio("sifive,test0")?;
     // SAFETY: as for the UART, with `Platform::test_device`.
     unsafe { test_device::init(test_device.start) };
+    // QEMU virt has eight VirtIO slots, and the ones with no device behind them are in the tree too.
+    let block_device = tree.mmio_device("virtio,mmio", |slot| {
+        // SAFETY: the tree describes this machine, so the slot's registers are there, and paging
+        // is off.
+        unsafe { virtio_block::is_block_device(slot.start) }
+    })?;
     Ok(Platform {
         ram: tree.memory()?,
         timebase_frequency: tree.timebase_frequency()?,
         uart,
         plic: tree.mmio("riscv,plic0")?,
         test_device,
+        block_device,
         device_tree: dtb..dtb + tree.size(),
     })
 }
@@ -108,8 +119,8 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     let kernel_space = paging::AddressSpace::kernel(&mut pages, &platform)
         .expect("free RAM holds the page tables");
     // SAFETY: `kernel_space` identity-maps the kernel image, all of RAM except the guard page
-    // under the kernel stack, and the UART, PLIC and test device blocks, which is everything the
-    // kernel touches.
+    // under the kernel stack, and the UART, PLIC and test device blocks and the block device's slot,
+    // which is everything the kernel touches.
     unsafe { kernel_space.activate() };
     let program = Elf::parse(user::PROGRAM, user::SEGMENT_RANGE)
         .unwrap_or_else(|error| panic!("user program: {error}"));
@@ -133,9 +144,10 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         unsafe { scheduler::SCHEDULER.lock().add(process) };
     }
     demonstrate_heap();
-    timer::init(platform.timebase_frequency);
     // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
     unsafe { plic::init(platform.plic.start) };
+    demonstrate_block_device(platform.block_device.as_ref());
+    timer::init(platform.timebase_frequency);
     // SAFETY: `trap::init` ran and `sstatus.SIE` was never set.
     unsafe { scheduler::run() }
 }
@@ -201,6 +213,45 @@ fn demonstrate_heap() {
         "a request above one page was served"
     );
     println!("a request above one page fails");
+}
+
+fn demonstrate_block_device(device: Option<&MmioDevice>) {
+    let Some(device) = device else {
+        println!("no virtio block device");
+        return;
+    };
+    let base = device.reg.start;
+    // SAFETY: `probe` found a VirtIO block device in this slot, the kernel's address space maps
+    // it, `plic::init` ran, and nothing else drives the device.
+    let sector_count = match unsafe { virtio_block::init(device) } {
+        Ok(sector_count) => sector_count,
+        Err(error) => {
+            println!("virtio block device at {base:#x}: {error}");
+            return;
+        }
+    };
+    println!(
+        "virtio block device at {base:#x}: interrupt source {}, {sector_count} sectors",
+        device.interrupt
+    );
+    let mut sector = [0; virtio_block::SECTOR_SIZE];
+    match virtio_block::read_sector(DEMONSTRATION_SECTOR, &mut sector) {
+        Ok(()) => {
+            let text = sector
+                .split(|&byte| byte == 0 || byte == b'\n')
+                .next()
+                .unwrap_or_default();
+            println!(
+                "sector {DEMONSTRATION_SECTOR} holds: {}",
+                text.escape_ascii()
+            );
+        }
+        Err(error) => println!("sector {DEMONSTRATION_SECTOR}: {error}"),
+    }
+    let Err(error) = virtio_block::read_sector(sector_count, &mut sector) else {
+        panic!("a sector past the end of the disk was read");
+    };
+    println!("refused sector {sector_count}: {error}");
 }
 
 #[panic_handler]
