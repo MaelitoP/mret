@@ -27,9 +27,14 @@ The kernel prints:
     freed the box, next box reuses 0x80092000
     vector of 100 squares at 0x80098000, sum 328350
     a request above one page fails
-    virtio block device at 0x10008000: interrupt source 8, 4 sectors
-    sector 1 holds: mret disk sector 1
-    refused sector 4: sector 4 is outside the disk
+    virtio block device at 0x10008000: interrupt source 8, 256 sectors
+    filesystem: 2 files
+    file hello.txt
+    file user
+    hello.txt: 20 bytes: hello from the disk
+    user: identical to the embedded user program
+    missing: file not found
+    refused sector 256: sector 256 is outside the disk
     hello from process 0
     hello from process 1
     hello from process 0
@@ -46,7 +51,7 @@ The kernel prints:
     process 1 exited with status 0
     no process left
 
-The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. The user program is a separate executable (the user crate), built with the kernel and embedded in its image as an ELF file. The kernel checks the file before it maps anything, and shows two files it refuses: one cut short, and one with a segment above the addresses it is allowed. QEMU runs with a small disk image, which the build writes to target/disk.img, attached as a VirtIO block device: the kernel finds it in the device tree, reads one sector through the device's queue and its interrupt, and refuses to read a sector past the end of the disk. The image's path is relative: run cargo from the top of the repository. After that come two processes that run the program, each in its own address space, and ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist: the kernel refuses all four and says so, and the process checks that it got the errors before it exits. When the last process exits, the kernel powers QEMU off.
+The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. The user program is a separate executable (the user crate), built with the kernel and embedded in its image as an ELF file. The kernel checks the file before it maps anything, and shows two files it refuses: one cut short, and one with a segment above the addresses it is allowed. QEMU runs with a small disk image, which the build writes, attached as a VirtIO block device: the kernel finds it in the device tree and reads it sector by sector through the device's queue and its interrupt. The image holds a small read-only filesystem with two files, a text and the user program. The kernel mounts it, lists the files, reads both by name, checks that the program on the disk is the one it embeds, reports a name that is not there, and refuses to read a sector past the end of the disk. The programs do not run from the disk yet. After that come two processes that run the program, each in its own address space, and ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist: the kernel refuses all four and says so, and the process checks that it got the errors before it exits. When the last process exits, the kernel powers QEMU off.
 
 To stop QEMU before that, press Ctrl-A, then X.
 

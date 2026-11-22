@@ -1,11 +1,12 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
-const DISK_IMAGE: &str = "target/disk.img";
-const DISK_SECTOR_SIZE: usize = 512;
-const DISK_SECTOR_COUNT: usize = 4;
+use mretfs::{Entry, Name, SECTOR_SIZE, Superblock};
+
+const DISK_SECTOR_COUNT: usize = 256;
+const HELLO: &[u8] = b"hello from the disk\n";
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -13,29 +14,49 @@ fn main() {
     println!("cargo::rustc-link-arg-bins=-T{dir}/linker.ld");
     println!("cargo::rerun-if-changed=abi");
     println!("cargo::rerun-if-changed=user");
-    println!(
-        "cargo::rustc-env=USER_ELF={}",
-        build_user_program().display()
-    );
-    write_disk_image();
+    let user_program = build_user_program();
+    println!("cargo::rustc-env=USER_ELF={}", user_program.display());
+    let user_program = fs::read(user_program).unwrap();
+    write_disk_image(&[("hello.txt", HELLO), ("user", &user_program)]);
 }
 
-fn write_disk_image() {
-    // Also runs the script again when the image is missing.
-    println!("cargo::rerun-if-changed={DISK_IMAGE}");
-    let mut image = Vec::new();
-    for sector in 0..DISK_SECTOR_COUNT {
-        let mut bytes = format!("mret disk sector {sector}\n").into_bytes();
-        bytes.resize(DISK_SECTOR_SIZE, 0);
-        image.extend(bytes);
+fn write_disk_image(files: &[(&str, &[u8])]) {
+    let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("disk.img");
+    fs::write(&path, disk_image(files)).unwrap();
+    // Cargo also sets it in the environment of the runner, which is how tools/qemu.sh finds the
+    // image.
+    println!("cargo::rustc-env=DISK_IMAGE={}", path.display());
+}
+
+fn disk_image(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let superblock = Superblock {
+        entry_count: files.len().try_into().unwrap(),
+    };
+    let data_start = superblock.data_start_sector();
+    let mut table = Vec::new();
+    let mut data = Vec::new();
+    for (name, content) in files {
+        let entry = Entry {
+            name: Name::new(name.as_bytes()).expect("a file name that fits the table"),
+            first_sector: data_start + (data.len() / SECTOR_SIZE) as u64,
+            file_size: content.len() as u64,
+        };
+        table.extend(entry.encode());
+        data.extend(*content);
+        data.resize(data.len().next_multiple_of(SECTOR_SIZE), 0);
     }
-    // Writing an image that is already right would make it newer than this run, and cargo would
-    // run the script again on every build.
-    if fs::read(DISK_IMAGE).is_ok_and(|current| current == image) {
-        return;
-    }
-    fs::create_dir_all(Path::new(DISK_IMAGE).parent().unwrap()).unwrap();
-    fs::write(DISK_IMAGE, image).unwrap();
+    table.resize(table.len().next_multiple_of(SECTOR_SIZE), 0);
+    let mut image = superblock.encode().to_vec();
+    image.extend(table);
+    image.extend(data);
+    let size = DISK_SECTOR_COUNT * SECTOR_SIZE;
+    assert!(
+        image.len() <= size,
+        "the files need more than the disk's {DISK_SECTOR_COUNT} sectors"
+    );
+    // A fixed size, so that the sector count the kernel prints does not depend on the profile.
+    image.resize(size, 0);
+    image
 }
 
 fn build_user_program() -> PathBuf {

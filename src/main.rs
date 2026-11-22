@@ -6,6 +6,7 @@ extern crate alloc;
 mod boot;
 mod device_tree;
 mod elf;
+mod filesystem;
 mod heap;
 mod lock;
 mod page;
@@ -28,11 +29,12 @@ use core::ops::Range;
 use core::panic::PanicInfo;
 use device_tree::{DeviceTree, MmioDevice};
 use elf::Elf;
+use filesystem::Filesystem;
 use uart::println;
 
 const MIB: usize = 1 << 20;
-// Not sector 0: a driver that ignores the sector number would read that one.
-const DEMONSTRATION_SECTOR: u64 = 1;
+// Not a multiple of the sector size: most of the reads start and end inside a sector.
+const COMPARISON_CHUNK_SIZE: usize = 1000;
 // One process per entry, which writes it.
 const PROCESS_TEXTS: [&str; 2] = ["hello from process 0\n", "hello from process 1\n"];
 
@@ -234,24 +236,69 @@ fn demonstrate_block_device(device: Option<&MmioDevice>) {
         "virtio block device at {base:#x}: interrupt source {}, {sector_count} sectors",
         device.interrupt
     );
-    let mut sector = [0; virtio_block::SECTOR_SIZE];
-    match virtio_block::read_sector(DEMONSTRATION_SECTOR, &mut sector) {
-        Ok(()) => {
-            let text = sector
-                .split(|&byte| byte == 0 || byte == b'\n')
-                .next()
-                .unwrap_or_default();
-            println!(
-                "sector {DEMONSTRATION_SECTOR} holds: {}",
-                text.escape_ascii()
-            );
+    match Filesystem::mount(sector_count) {
+        Ok(filesystem) => {
+            if let Err(error) = demonstrate_filesystem(&filesystem) {
+                println!("filesystem: {error}");
+            }
         }
-        Err(error) => println!("sector {DEMONSTRATION_SECTOR}: {error}"),
+        Err(error) => println!("no filesystem: {error}"),
     }
+    let mut sector = [0; virtio_block::SECTOR_SIZE];
     let Err(error) = virtio_block::read_sector(sector_count, &mut sector) else {
         panic!("a sector past the end of the disk was read");
     };
     println!("refused sector {sector_count}: {error}");
+}
+
+fn demonstrate_filesystem(filesystem: &Filesystem) -> Result<(), filesystem::Error> {
+    println!("filesystem: {} files", filesystem.file_count());
+    let mut files = filesystem.files();
+    while let Some((name, _)) = files.next_file()? {
+        println!("file {name}");
+    }
+
+    let hello = filesystem.find(b"hello.txt")?;
+    let mut text = [0; 64];
+    let length = hello.size().min(text.len() as u64) as usize;
+    let text = &mut text[..length];
+    hello.read_exact_at(text, 0)?;
+    println!(
+        "hello.txt: {} bytes: {}",
+        hello.size(),
+        text.trim_ascii_end().escape_ascii()
+    );
+
+    let verdict = if file_holds(&filesystem.find(b"user")?, user::PROGRAM)? {
+        "identical to"
+    } else {
+        "differs from"
+    };
+    println!("user: {verdict} the embedded user program");
+
+    match filesystem.find(b"missing") {
+        Ok(_) => println!("missing: found"),
+        Err(error @ filesystem::Error::NotFound) => println!("missing: {error}"),
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+fn file_holds(file: &filesystem::File, expected: &[u8]) -> Result<bool, filesystem::Error> {
+    if file.size() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0; COMPARISON_CHUNK_SIZE];
+    let mut offset = 0;
+    for expected_chunk in expected.chunks(COMPARISON_CHUNK_SIZE) {
+        let read = &mut buffer[..expected_chunk.len()];
+        file.read_exact_at(read, offset)?;
+        if read != expected_chunk {
+            return Ok(false);
+        }
+        offset += expected_chunk.len() as u64;
+    }
+    Ok(true)
 }
 
 #[panic_handler]

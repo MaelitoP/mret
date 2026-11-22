@@ -16,3 +16,4 @@ jobs:
       - run: python3 tests/boot.py
       - run: python3 tests/boot.py --release
       - run: python3 tests/boot.py --no-disk
+      - run: python3 tests/boot.py --no-filesystem

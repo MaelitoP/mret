@@ -27,7 +27,7 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    9. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
    10. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    11. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments.
-3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space and turns paging on, checks the embedded user program (`Elf::parse`, see "User mode"), creates two processes from it (`Process::new`, see "Processes") and hands them to the scheduler, shows two ELF files it refuses, demonstrates the kernel heap, sets up the PLIC, sets up the block device and reads a sector from it (see "Block device"), arms the timer, then switches to the first process's address space and drops to U-mode with `scheduler::run` (see "Scheduler"). From then on the kernel only runs in the trap handler, until the last process exits and the kernel powers QEMU off (see "System calls").
+3. **`kmain(hart_id, dtb)`** (`src/main.rs`, S-mode) sets up the trap vector, reads the device tree (`probe`, which sets up the UART and the test device as it finds them, see "Device tree"), prints what it found, fills the page allocator and demonstrates it, builds the kernel address space and turns paging on, checks the embedded user program (`Elf::parse`, see "User mode"), creates two processes from it (`Process::new`, see "Processes") and hands them to the scheduler, shows two ELF files it refuses, demonstrates the kernel heap, sets up the PLIC, sets up the block device (see "Block device"), mounts the filesystem it holds and reads two files from it (see "Filesystem"), arms the timer, then switches to the first process's address space and drops to U-mode with `scheduler::run` (see "Scheduler"). From then on the kernel only runs in the trap handler, until the last process exits and the kernel powers QEMU off (see "System calls").
 
 ## Device tree
 
@@ -264,7 +264,7 @@ The echo translates two keys and keeps no state: Enter (`\r`) is echoed as `\r\n
 
 QEMU virt has eight VirtIO MMIO slots of 4 KiB, from `0x1000_1000`, all in the device tree as `virtio,mmio` nodes whether or not a device is plugged in. `probe` walks them with `DeviceTree::mmio_device` and keeps the first one for which `virtio_block::is_block_device` holds: the magic register reads `virt` and the device id is 2 (an empty slot has id 0). QEMU plugs a single device into the last slot, `0x1000_8000`, source 8, which is why the interrupt source is read from the tree. With no disk, `Platform::block_device` is `None`, `kmain` prints `no virtio block device` and the boot goes on.
 
-The transport has two versions, and the driver only speaks the modern one (version 2): `.cargo/config.toml` runs QEMU with `-global virtio-mmio.force-legacy=false`, since QEMU's default is still the legacy one. Legacy wants the three parts of a queue contiguous, at offsets it fixes, across more than one page, which `page::Allocator` cannot provide; modern takes three independent addresses. A legacy device is refused with `UnsupportedVersion`.
+The transport has two versions, and the driver only speaks the modern one (version 2): the runner, `tools/qemu.sh`, runs QEMU with `-global virtio-mmio.force-legacy=false`, since QEMU's default is still the legacy one. Legacy wants the three parts of a queue contiguous, at offsets it fixes, across more than one page, which `page::Allocator` cannot provide; modern takes three independent addresses. A legacy device is refused with `UnsupportedVersion`.
 
 ### Setting it up
 
@@ -314,11 +314,69 @@ The state is `DEVICE`, an `InterruptLock<Option<Device>>`: the registers, the in
 
 ### The disk image
 
-`build.rs` writes `target/disk.img`: 4 sectors, each starting with the line `mret disk sector N` and zero-filled after it. `kmain` reads sector 1, not sector 0, which a driver that ignored the sector number would return, and prints its first line. It then asks for sector 4, the first one past the end, and prints the refusal. The runner in `.cargo/config.toml` attaches the image read-only (`-drive file=target/disk.img,...,readonly=on` and `-device virtio-blk-device`), so `cargo run` and the boot test use the same disk and neither can change it. The path is relative: `cargo run` must be started from the repository root, as `tests/boot.py` does.
+`build.rs` writes `disk.img` in its `OUT_DIR`: 256 sectors (128 KiB) that hold a filesystem (see "Filesystem") and zeroes after it. The size is fixed so that the sector count the kernel prints is the same in every build. The image holds the user program, which differs between the debug and release builds, and `OUT_DIR` is one directory per profile and set of features: each kernel has the image that the run of `build.rs` which built it wrote, with the very file it embeds.
 
-`build.rs` only writes the image when its content differs, and names it in `rerun-if-changed`, so a deleted image comes back on the next build. Writing outside `OUT_DIR` is what a build script should not do; it is done here because the runner is a fixed command line that cannot know `OUT_DIR`.
+A build script cannot know where cargo puts the kernel's ELF file, and the runner is only given that file's path. They meet through the environment: `build.rs` prints `cargo::rustc-env=DISK_IMAGE=<path>`, and cargo sets the variables a package's build script declares that way when `cargo run` starts the package's binary, here the runner. Nothing depends on the layout of the target directory, or on a build directory configured apart from it. Cargo documents that run-time behavior and discourages it for executables, which it ties to cargo; the runner only ever runs under cargo. `OUT_DIR` itself is documented as set during compilation only, which is why the script does not read it.
+
+The runner is `tools/qemu.sh`, which cargo calls with the kernel's path: it attaches the image `DISK_IMAGE` names, read-only (`-drive file=...,readonly=on` and `-device virtio-blk-device`), so `cargo run` and the boot test use the disk of the kernel they boot and neither can change it. `cargo run` works from any directory of the repository. The `MRET_DISK` environment variable names another image, or is `none` to boot without a disk; started by hand, without cargo, the script needs it.
+
+After the filesystem's demonstration, `kmain` asks the driver for sector 256, the first one past the end, and prints the refusal.
 
 Not there yet: writes, more than one request in flight, a block cache, a timeout (a device that never answers hangs the kernel), the other VirtIO device types, the legacy and PCI transports.
+
+## Filesystem
+
+The disk holds a read-only filesystem of mret's own, mretfs: a flat table of named files. `build.rs` writes it and the kernel reads a file from it by name. It is the base of `exec` from disk (roadmap C).
+
+### On disk
+
+Every integer is little-endian. The superblock, the table and each file's data start on a sector boundary.
+
+| Sectors | Holds |
+|---------|-------|
+| 0 | the superblock: the magic `mretfs\0\0` (8 bytes), the version (`u32`, 1), the number of entries (`u32`), then zeroes |
+| 1.. | the file table: 8 entries of 64 bytes per sector, zero-filled after the last one |
+| then | the data of each file, zero-filled up to the next sector |
+
+An entry is a name (48 bytes: the name is the bytes before the first NUL, or all 48), the file's first sector (`u64`) and its size in bytes (`u64`). There are no directories, permissions or timestamps, and nothing records which sectors are free: the image is written once, by the build.
+
+A custom format, not a tar archive: `ustar` stores its numbers as octal text and checksums every header, which both the writer and the kernel would have to implement, has no superblock, and finds a file by walking the headers one by one across the disk. What it would give is `tar tf` on the host.
+
+The layout is the `mretfs` crate (`mretfs/src/lib.rs`), which the kernel depends on and `build.rs` build-depends on, so there is one definition for the reader and the writer, as `abi` is for system calls. It holds the offsets, `Superblock` and `Entry`, each with `encode` and `parse`, `Name`, and the two sums the writer and the reader must agree on: `Superblock::data_start_sector`, the first sector after the table, and `Entry::end_sector`, the sector after the file's last one, `None` when it overflows. `parse` takes an array of the right size (`&[u8; 512]`, `&[u8; 64]`), so a short input cannot be expressed and the fields are read at constant offsets: nothing on the disk can make it panic. `Superblock::parse` refuses a bad magic or a version other than 1; `Entry::parse` cannot fail, and says nothing about whether the file is inside the disk. `Name::new`, which `build.rs` uses, refuses a name that is empty, longer than 48 bytes or that holds a NUL. A `Name` read from a disk is any 48 bytes: it is compared as bytes, and printed escaped.
+
+`build.rs` puts two files in the image: `hello.txt`, the text `hello from the disk`, and `user`, the user program's ELF file, the same bytes it passes to `include_bytes!`.
+
+### In the kernel
+
+`src/filesystem.rs` reads the disk through `virtio_block::read_sector`, and treats what it reads as untrusted.
+
+- `Filesystem::mount(sector_count)` reads sector 0, parses the superblock and checks that the file table it announces fits in the disk's `sector_count` sectors, which `virtio_block::init` returned. A `Filesystem` is two numbers, the disk's size and the number of files: `kmain` keeps it in a local. `exec` from a system call will need it in a global.
+- `Filesystem::files` returns a `Files`, a walk over the table in order: `Files::next_file` returns `Result<Option<(Name, File)>, Error>`, as `device_tree::Nodes::next_node` does, and reads a table sector each time it reaches one. Nothing is cached: every walk reads the table again.
+- `Filesystem::find(name)` returns the first file with that name, compared as bytes, or `NotFound`. An error met in the table before that file is returned instead, so a bad entry hides the files after it. A name the table cannot hold (empty, longer than 48 bytes, with a NUL) is `NotFound` without a read: a blank entry would otherwise match the empty name.
+- A `File` is a first sector and a size, and only exists once `first sector + ceil(size / 512)` was checked, without overflow, to be inside the disk. Every sector it reads later is therefore one the driver accepts. Nothing else is checked: a file may lie over the superblock, the table or another file, and two entries may have the same name.
+- `File::read_exact_at(buffer, offset)` fills `buffer` from any offset of the file, or fails with `ReadPastEnd` without reading anything when the range does not end inside the file. It reads each sector into a buffer on the stack and copies the part it needs: one path for whole and partial sectors, at the cost of one copy.
+
+| Error | When |
+|-------|------|
+| `Format(BadMagic)` | sector 0 does not start with the magic: the disk holds no filesystem |
+| `Format(UnsupportedVersion)` | the version is not 1 |
+| `TableOutsideDisk` | the file table does not fit in the disk |
+| `FileOutsideDisk` | an entry's sectors do not fit in the disk |
+| `NotFound` | no entry has the name |
+| `ReadPastEnd` | a read does not end inside the file |
+| `Io` | the driver's error for a sector |
+
+Reading at an offset, into the caller's buffer, is what the kernel's memory allows: the heap serves at most one page, `page::Allocator` hands out single pages, and the user program is larger than a page, so no buffer can hold the whole file. The loader will not need one: it can read the headers from the file's first page, then each page of a segment straight into the page it maps.
+
+The module takes no lock. `DEVICE` is locked inside `read_sector` only, and stays the innermost lock. A file of N sectors is N requests, each waiting for its interrupt (see "External interrupts"), with no timeout. From `kmain` that happens before the timer is armed. From a system call, once a timer tick is pending, each wait spins until the device answers instead of sleeping, which is correct and slower.
+
+### The demonstration
+
+`demonstrate_block_device` mounts the filesystem and prints the number of files and their names, the size and the text of `hello.txt`, whether `user` is the embedded user program, and the error for the name `missing`. `user` is read in chunks of 1000 bytes, so most reads start and end inside a sector, and each chunk is compared with `user::PROGRAM`: every byte of the file is checked. `Elf::parse` is not run on the copy from the disk, since it takes the whole file as one slice.
+
+A disk that holds no filesystem is not an error for the boot: `kmain` prints `no filesystem: bad magic` (or the other mount errors) and goes on, as it does without a disk. An error after the mount is printed as `filesystem: <error>`.
+
+Not there yet: `exec` from a file (the user program still runs from the copy in the kernel image), file descriptors and the `open` and `read` system calls, directories, writes, a cache of the table.
 
 ## Memory map
 
@@ -417,7 +475,7 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | File | Role |
 |------|------|
 | `src/boot.rs` | `_start`: M-mode entry, the switch to S-mode |
-| `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), `PROCESS_TEXTS`, the page, refused ELF, heap and block device demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
+| `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), `PROCESS_TEXTS`, the page, refused ELF, heap, block device and filesystem demonstrations, panic handler (interrupts off, print, halt; power-off with failure under `boot-test`), `halt` |
 | `src/device_tree.rs` | Flattened device tree parser: `DeviceTree`, its `mmio` / `memory` / `timebase_frequency` lookups, `mmio_device` and `MmioDevice` (the first node of a kind that a closure accepts, with its interrupt), `Nodes`, `Node::property` / `reg`, `Error` |
 | `src/trap.rs` | Trap entry/exit (`trap_entry`), `TrapFrame` (the registers and `sepc`; `at_entry` builds the one a program starts from; `a0`, `a1`, `a7`, `set_a0` for system calls), `trap_handler`, `wait_for_interrupt` (how kernel code waits for a device), cause names, `enter_user`, `disable_interrupts` |
 | `src/syscall.rs` | System calls: `handle` (the dispatch on `a7`), `write`, `exit` |
@@ -432,17 +490,20 @@ Any access outside these ranges, or against their permissions, raises a page fau
 | `src/timer.rs` | Supervisor timer: `init` (records the frequency, closes the counters to U-mode), `arm` (programs `stimecmp`) |
 | `src/plic.rs` | PLIC driver for hart 0's S-mode context: `Source` (a valid source number), `init`, `enable`, `claim`, `complete` |
 | `src/virtio_block.rs` | VirtIO block driver, modern MMIO transport: `is_block_device`, `init` (negotiation, the queue), `read_sector` (synchronous), `handle_interrupt`, `interrupt_source`, `Error`, `SECTOR_SIZE` |
+| `src/filesystem.rs` | Read-only mretfs filesystem on the block device: `Filesystem::mount`, `files` and `Files::next_file` (the walk over the table), `find` (a file by name), `File::size` and `read_exact_at`, `Error` |
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output, `println!`, `print_bytes` (bytes that need not be UTF-8), `handle_interrupt` (echoes received bytes) |
 | `src/test_device.rs` | QEMU's test device: `init`, and `power_off`, which ends the emulation with an exit code |
-| `tests/boot.py` | Boot test: runs the kernel under QEMU, checks the console output and the exit code; `--no-disk` runs it without the disk |
+| `tests/boot.py` | Boot test: runs the kernel under QEMU, checks the console output and the exit code; `--no-disk` runs it without the disk, `--no-filesystem` with a disk of zeroes |
 | `tests/boot.expected` | Console output the boot test expects, with every hexadecimal value masked as `0x?` |
 | `linker.ld` | Memory layout and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_trap_stack_top` / `_stack_guard_*` / `_stack_top` / `_free_ram_start` symbols |
-| `build.rs` | Passes `linker.ld` to the linker, builds the `user` crate and passes the path of its ELF file to the kernel (`USER_ELF`), writes the disk image `target/disk.img` |
+| `build.rs` | Passes `linker.ld` to the linker, builds the `user` crate and passes the path of its ELF file to the kernel (`USER_ELF`), writes the disk image `disk.img` in `OUT_DIR`, with the user program in it, and passes its path to the runner (`DISK_IMAGE`) |
 | `abi/src/lib.rs` | The `abi` crate, shared by the kernel and the user program: the system call numbers (`WRITE`, `YIELD`, `EXIT`, and `UNASSIGNED`) and `Error` |
+| `mretfs/src/lib.rs` | The `mretfs` crate, shared by the kernel and `build.rs`: the filesystem's on-disk layout, `Superblock` and `Entry` with `encode` and `parse`, `Name`, `Error` |
 | `user/src/main.rs` | The user program (writes its text and yields twice, checks that four bad system calls fail, exits) and its `ecall` wrappers |
 | `user/linker.ld` | The user program's layout: linked at `0x4000_0000`, one page-aligned zone per permission |
 | `user/build.rs` | Passes `user/linker.ld` to the linker and strips the symbols and debug sections |
-| `.cargo/config.toml` | Default target, QEMU runner (the machine, the modern VirtIO transport, the disk), `cargo qemu-gdb` alias |
+| `.cargo/config.toml` | Default target, the runner (`tools/qemu.sh`), `cargo qemu-gdb` alias |
+| `tools/qemu.sh` | The runner: the QEMU command line (the machine, the modern VirtIO transport), with the disk image `DISK_IMAGE` names, or the one `MRET_DISK` names |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, the components (`clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustfmt`) |
 | `.github/workflows/ci.yml` | CI: format, lint and build checks, then the boot test, on every push and pull request |
 
@@ -450,13 +511,13 @@ Any access outside these ranges, or against their permissions, raises a page fau
 
 `cargo build` compiles for `riscv64gc-unknown-none-elf` (`no_std`, `no_main`, panic aborts) and links with Rust's built-in `rust-lld` using `linker.ld`. No GNU cross toolchain is involved.
 
-The repository is a Cargo workspace of three packages: the kernel at the root, `abi` and `user`. The kernel must embed the user program's ELF file, and stable Cargo cannot make one package's binary an input of another, so the kernel's `build.rs` builds it: it runs `cargo build --package user` for the same target and profile, with `OUT_DIR/user` as the target and build directory, and passes the path of the result to the kernel in the `USER_ELF` environment variable, which `include_bytes!` reads. The nested build has its own directory because the outer `cargo` holds the lock of the main one and the nested one would wait for it forever; `build.rs` sets `CARGO_BUILD_BUILD_DIR` as well as `--target-dir`, for the case where a build directory is configured apart from the target directory. `build.rs` removes `RUSTC_WORKSPACE_WRAPPER` from its environment: `cargo clippy` sets it, and the nested build must produce the program, not lint it. It runs again when a file under `user/` or `abi/` changes. The user program is linked with `user/linker.ld` and without its symbols and debug sections, which would be most of the file and are of no use inside the kernel image.
+The repository is a Cargo workspace of four packages: the kernel at the root, `abi`, `mretfs` and `user`. The kernel must embed the user program's ELF file, and stable Cargo cannot make one package's binary an input of another, so the kernel's `build.rs` builds it: it runs `cargo build --package user` for the same target and profile, with `OUT_DIR/user` as the target and build directory, and passes the path of the result to the kernel in the `USER_ELF` environment variable, which `include_bytes!` reads. The nested build has its own directory because the outer `cargo` holds the lock of the main one and the nested one would wait for it forever; `build.rs` sets `CARGO_BUILD_BUILD_DIR` as well as `--target-dir`, for the case where a build directory is configured apart from the target directory. `build.rs` removes `RUSTC_WORKSPACE_WRAPPER` from its environment: `cargo clippy` sets it, and the nested build must produce the program, not lint it. It runs again when a file under `user/` or `abi/` changes. The user program is linked with `user/linker.ld` and without its symbols and debug sections, which would be most of the file and are of no use inside the kernel image.
 
-The root package is the workspace's default member, so `cargo build`, `cargo run` and `cargo clippy` act on the kernel (and build the user program through `build.rs`). `cargo fmt` formats the three packages; linting `user` needs `cargo clippy --workspace`.
+The root package is the workspace's default member, so `cargo build`, `cargo run` and `cargo clippy` act on the kernel (and build the user program through `build.rs`). `cargo fmt` formats the four packages; linting `abi`, `mretfs` and `user` needs `cargo clippy --workspace`.
 
-`build.rs` also writes the disk image, `target/disk.img` (see "Block device").
+`build.rs` also writes the disk image, `disk.img`, in `OUT_DIR`, with the user program in it, and passes its path to the runner in the `DISK_IMAGE` environment variable (see "Block device" and "Filesystem"). It uses the `mretfs` crate for the layout, a build dependency that cargo compiles for the host.
 
-`cargo run` hands the kernel's ELF to `qemu-system-riscv64 -kernel`, which loads it at its link addresses, with the disk image attached as a VirtIO block device.
+`cargo run` hands the kernel's ELF to the runner, `tools/qemu.sh`, which runs `qemu-system-riscv64 -kernel` on it with the disk image attached as a VirtIO block device. QEMU loads the kernel at its link addresses.
 
 ## Boot test
 
@@ -472,9 +533,13 @@ The script then checks three things:
 
 No `tick` appears in the expected output. The processes take turns through `yield`, not the timer, and the last one exits before the first timer interrupt, which comes one second of guest time after `timer::init`. The script runs QEMU with `-icount shift=10`, which advances guest time by 1024 ns per executed instruction instead of following the host clock, so that holds however slow the host is. The debug build, which runs the most kernel instructions, powers off about 0.24 second of guest time after `timer::init`, the release build about 0.02 second: a margin of about 0.76 second, some 740 000 instructions, before a `tick` would land in the output. The boot test does not exercise the switch on the timer interrupt.
 
-The expected output holds the two lines of the block device: its interrupt source and its 4 sectors, the text of sector 1, which only a read that went through the queue and its interrupt can produce, and the refusal of sector 4. The read happens before `timer::init`, so it does not eat into the margin above.
+The expected output holds the lines of the block device and of the filesystem: the interrupt source and the 256 sectors, the two files' names, the size and the text of `hello.txt`, the verdict on `user`, which only reads of every sector of the file through the queue and its interrupt can produce, the name that is not found, and the refusal of sector 256. None of these depends on the profile: the size of `user` is not printed. The reads happen before `timer::init`, so they do not eat into the margin above.
 
-`python3 tests/boot.py --no-disk` boots without the disk: it replaces the runner, through the `CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUNNER` environment variable, with the same QEMU command minus the disk (the command is written twice, in `.cargo/config.toml` and in the script). The output is compared with `tests/boot.expected` in which the block device's lines are replaced by the line `no virtio block device`, so there is one expected file, and the run without a disk must print everything else unchanged. It takes the same other arguments.
+`python3 tests/boot.py --no-disk` boots without the disk: it sets `MRET_DISK=none`, which the runner reads. The output is compared with `tests/boot.expected` in which the lines from the block device's first to the refused sector are replaced by the line `no virtio block device`, so there is one expected file, and the run without a disk must print everything else unchanged.
+
+`python3 tests/boot.py --no-filesystem` boots with a disk of the same size that holds only zeroes, a temporary file that `MRET_DISK` names. The filesystem's lines are replaced by `no filesystem: bad magic`; the block device's line and the refused sector stay. Both options take the same other arguments.
+
+The boot test covers a valid image, a missing name and a bad magic. The other errors (`UnsupportedVersion`, `TableOutsideDisk`, `FileOutsideDisk`, `ReadPastEnd`, a disk error) and a table longer than one sector are not exercised until the format has host unit tests (roadmap T).
 
 When the expected output changes, edit `tests/boot.expected` by hand.
 
@@ -491,6 +556,7 @@ When the expected output changes, edit `tests/boot.expected` by hand.
 7. `python3 tests/boot.py`
 8. `python3 tests/boot.py --release`
 9. `python3 tests/boot.py --no-disk`
+10. `python3 tests/boot.py --no-filesystem`
 
 The runner is pinned instead of `ubuntu-latest` so that neither the package name nor the QEMU version changes when the label moves to another Ubuntu release: on 24.04, `qemu-system-riscv64` is in `qemu-system-misc` (QEMU 8.2). The install skips the recommended packages (disk tools, display modules, UEFI and PXE firmware), which a `-nographic`, `-bios none` boot does not use.
 
@@ -527,9 +593,11 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - An `InterruptLock` guard must be dropped before `trap::enter_user`, which never returns: the lock would stay held and the first `lock` in the trap handler would panic. `kmain` drops its `page::ALLOCATOR` guard before `scheduler::run` for that reason, and `scheduler::run` takes the `scheduler::SCHEDULER` guard for one statement only. The same holds for the `sret` at the end of `trap_entry`: `trap_handler` drops every guard before it returns.
 - The panic handler must not take an `InterruptLock`. A panic can start while one is held, and no guard is dropped after it (the target aborts on panic, and the handler never returns), so the lock stays held. Nothing runs afterwards, so that is harmless as long as the handler only prints.
 - `InterruptLock` guards must be dropped in the reverse order of their locks, which scoping does by default. There is no nesting count: with interrupts on, dropping the outer guard first would enable them while the inner lock is still held. Four locks exist, `page::ALLOCATOR`, the heap's, `scheduler::SCHEDULER` and the block driver's `DEVICE`, which is the innermost: nothing is locked while it is held (`virtio_block::init` takes `page::ALLOCATOR` for its two pages and releases it before it takes `DEVICE`). The nesting is always in the same order: `scheduler::SCHEDULER` (in `Scheduler::add`, when the `Vec` grows), then the heap's lock, then `page::ALLOCATOR` (in `Heap::alloc`). System calls take `scheduler::SCHEDULER` alone; `exit` still holds it when it powers off, which is harmless because `power_off` never returns.
-- `virtio_block::read_sector` waits by handling interrupts, so its caller must not hold a lock that an interrupt handler takes (`DEVICE` itself), and it must not be called from `virtio_block::handle_interrupt`. A caller that holds `scheduler::SCHEDULER`, as a system call may, is fine: no external interrupt handler takes it.
+- `virtio_block::read_sector` waits by handling interrupts, so its caller must not hold a lock that an interrupt handler takes (`DEVICE` itself), and it must not be called from `virtio_block::handle_interrupt`. A caller that holds `scheduler::SCHEDULER`, as a system call may, is fine: no external interrupt handler takes it. The same holds for everything in `src/filesystem.rs` that reads the disk (`mount`, `next_file`, `find`, `read_exact_at`).
 - The memory shared with the block device (`Queue`, `Request`) is never behind a reference: the device writes it at any time between a notification and its interrupt. Raw pointers and volatile accesses only.
-- The disk image is one file, `target/disk.img`, shared by the debug and release builds and written by whichever `build.rs` ran last. That is right while its content does not depend on the build. An image that holds the user program (roadmap C) differs between the two: it then belongs next to the kernel's ELF file, one per profile, and the runner must become a script that finds it from the kernel's path.
+- The disk image holds the user program, so there is one per build, in the `OUT_DIR` of the `build.rs` run that built the kernel, and the runner gets its path from cargo (`DISK_IMAGE`), not from the kernel's path. A kernel booted with another profile's image (through `MRET_DISK`, say) still mounts it, but `user` is then another build of the program.
+- What the disk holds is not trusted. `mretfs` parses fixed-size arrays at constant offsets, `File` only exists for sectors inside the disk, and every sum of fields that could overflow is checked, the others being bounded by an earlier check (`mount`'s table check, what a `File` guarantees): a bad image is a `filesystem::Error`, never a panic. A new field must keep that.
+- The filesystem's layout is the `mretfs` crate: a change there rebuilds the kernel and `build.rs` together, and must change the version when an older kernel would misread the new image.
 - Nothing may allocate from the heap (`Box`, `Vec`) while holding the `page::ALLOCATOR` guard: a refill would lock `page::ALLOCATOR` a second time and panic. `kmain` adds the processes to the scheduler and runs its heap demonstration after dropping the guard for that reason.
 - The panic handler must not allocate, for the same reason it must not take an `InterruptLock`: a panic can start inside the heap, with its lock held. It formats the message straight to the UART, with no `format!` and no `String`.
 - The trap handler does not use the heap yet: `Scheduler::switch`, `Scheduler::exit_current` and the system calls do not allocate (`write` copies into a buffer on the kernel stack, and an exited process's slot stays in the `Vec`). It could: interrupts only land while U-mode runs, so only an exception raised inside the heap can find its lock held, and every exception but an S-mode breakpoint panics.
@@ -567,7 +635,7 @@ B. Processes (Marz 6–8):
 C. Storage (Marz 9–11):
 
 - [x] VirtIO block driver (MMIO transport, virtqueue, PLIC interrupt)
-- [ ] Read-only filesystem
+- [x] Read-only filesystem: a flat table of files (mretfs), written by the build, read by name
 - [ ] `exec` from disk
 
 D. Beyond the course:

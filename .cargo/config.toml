@@ -2,14 +2,7 @@
 target = "riscv64gc-unknown-none-elf"
 
 [target.riscv64gc-unknown-none-elf]
-# The disk is target/disk.img, written by build.rs: run from the repository root.
-runner = [
-    "qemu-system-riscv64", "-machine", "virt", "-bios", "none", "-nographic",
-    "-global", "virtio-mmio.force-legacy=false",
-    "-drive", "file=target/disk.img,if=none,format=raw,readonly=on,id=disk",
-    "-device", "virtio-blk-device,drive=disk",
-    "-kernel",
-]
+runner = "tools/qemu.sh"
 
 [alias]
 qemu-gdb = "run -- -s -S"

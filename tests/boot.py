@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Boots the kernel in QEMU and checks its console output and exit code.
 
-Usage: tests/boot.py [--no-disk] [cargo run options, such as --release]
+Usage: tests/boot.py [--no-disk | --no-filesystem] [cargo run options, such as --release]
 
 With --no-disk, QEMU runs without the disk: the kernel must say so in place of the block device's
-lines, and print everything else.
+lines, and print everything else. With --no-filesystem, the disk is as large but holds only zeroes:
+the kernel must say so in place of the filesystem's lines.
 """
 
 import difflib
@@ -13,24 +14,50 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 
 TIMEOUT_SECONDS = 120
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXPECTED = ROOT / "tests" / "boot.expected"
-RUNNER_VARIABLE = "CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUNNER"
-# The runner of .cargo/config.toml, without the disk.
-RUNNER_WITHOUT_DISK = "qemu-system-riscv64 -machine virt -bios none -nographic -kernel"
+# Read by the runner, tools/qemu.sh.
+DISK_VARIABLE = "MRET_DISK"
+DISK_SIZE = 256 * 512
 NO_DISK_LINE = "no virtio block device\n"
-BLOCK_DEVICE_LINES = r"virtio block device at .*\nsector \d+ holds: .*\nrefused sector .*\n"
+BLOCK_DEVICE_LINES = r"(?m)^virtio block device at .*\n(?:.*\n)*?refused sector .*\n"
+NO_FILESYSTEM_LINE = "no filesystem: bad magic\n"
+FILESYSTEM_LINES = r"(?m)^filesystem: .*\n(?:.*\n)*?missing: .*\n"
 
 
 def main():
     arguments = sys.argv[1:]
-    no_disk = "--no-disk" in arguments
-    environment = dict(os.environ)
-    if no_disk:
+    expected = EXPECTED.read_text()
+    if "--no-disk" in arguments and "--no-filesystem" in arguments:
+        return fail("--no-disk and --no-filesystem exclude each other", "")
+    if "--no-disk" in arguments:
         arguments.remove("--no-disk")
-        environment[RUNNER_VARIABLE] = RUNNER_WITHOUT_DISK
+        return boot(arguments, "none", replace(expected, BLOCK_DEVICE_LINES, NO_DISK_LINE))
+    if "--no-filesystem" in arguments:
+        arguments.remove("--no-filesystem")
+        expected = replace(expected, FILESYSTEM_LINES, NO_FILESYSTEM_LINE)
+        with tempfile.NamedTemporaryFile() as disk:
+            disk.write(bytes(DISK_SIZE))
+            disk.flush()
+            return boot(arguments, disk.name, expected)
+    return boot(arguments, None, expected)
+
+
+def replace(expected, lines, line):
+    expected, count = re.subn(lines, line, expected)
+    if count != 1:
+        sys.exit(fail(f"{EXPECTED.name} does not hold the lines that {line!r} replaces", ""))
+    return expected
+
+
+def boot(arguments, disk, expected):
+    environment = dict(os.environ)
+    environment.pop(DISK_VARIABLE, None)
+    if disk is not None:
+        environment[DISK_VARIABLE] = disk
     command = ["cargo", "run", "--features", "boot-test", *arguments]
     # -icount ties guest time to executed instructions, so the processes exit before the first
     # timer tick on any host, however slow.
@@ -45,7 +72,8 @@ def main():
         text=True,
         errors="replace",
     )
-    # `cargo run` replaces itself with QEMU, so killing the process kills QEMU.
+    # `cargo run` replaces itself with the runner, and the runner with QEMU, so killing the
+    # process kills QEMU.
     try:
         output, _ = process.communicate(timeout=TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
@@ -55,11 +83,6 @@ def main():
 
     # Addresses depend on the size of the kernel image.
     masked = re.sub(r"0x[0-9a-f]+", "0x?", output)
-    expected = EXPECTED.read_text()
-    if no_disk:
-        expected, count = re.subn(BLOCK_DEVICE_LINES, NO_DISK_LINE, expected)
-        if count != 1:
-            return fail(f"{EXPECTED.name} does not hold the block device's lines", output)
     if masked != expected:
         diff = difflib.unified_diff(
             expected.splitlines(keepends=True),

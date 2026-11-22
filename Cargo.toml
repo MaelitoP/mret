@@ -1,5 +1,5 @@
 [workspace]
-members = ["abi", "user"]
+members = ["abi", "mretfs", "user"]
 
 [package]
 name = "mret"
@@ -8,6 +8,10 @@ edition = "2024"
 
 [dependencies]
 abi = { path = "abi" }
+mretfs = { path = "mretfs" }
+
+[build-dependencies]
+mretfs = { path = "mretfs" }
 
 [features]
 boot-test = []
