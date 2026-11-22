@@ -30,6 +30,7 @@ process 0: system call 1 failed: bad address
 process 0: system call 1 failed: bad address
 process 0: system call 0 failed: unknown system call
 process 0 exited with status 0
+process 0 returned every page it took
 process 1: system call 1 failed: bad address
 process 1: system call 1 failed: bad address
 process 1: system call 1 failed: bad address

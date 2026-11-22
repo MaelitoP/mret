@@ -11,7 +11,7 @@ pub static SCHEDULER: InterruptLock<Scheduler> = InterruptLock::new(Scheduler::n
 /// process's index in the table is its number, and stays its number after it exits: its slot is
 /// then `None`.
 ///
-/// Every process was built by `Process::new` from the space `AddressSpace::kernel` returned,
+/// Every process was built by `Process::new` from the space `KernelSpace::new` returned,
 /// the one the kernel ran in before the first process: `add` requires it, `switch` and `run`
 /// rely on it.
 pub struct Scheduler {
@@ -32,7 +32,7 @@ impl Scheduler {
 
     /// # Safety
     ///
-    /// `process` must have been built from the kernel's address space (`AddressSpace::kernel`).
+    /// `process` must have been built from the kernel's address space (`KernelSpace::new`).
     ///
     /// # Panics
     ///
@@ -71,20 +71,24 @@ impl Scheduler {
             .expect("the current process is still in the table");
     }
 
-    /// Takes the current process out of the round-robin for good, without saving `frame`, and
-    /// makes the next process current as `switch` does.
+    /// Takes the current process out of the round-robin for good, without saving `frame`, makes
+    /// the next process current as `switch` does, and returns the one that exited: `satp` no
+    /// longer holds its address space, so the caller can free it.
     ///
     /// # Errors
     ///
     /// `NoProcessLeft` if it was the last process. `frame` is unchanged, and the kernel must not
-    /// return to U-mode.
+    /// return to U-mode. `satp` still holds that process's address space, which is not freed.
     ///
     /// # Panics
     ///
-    /// If no process was added.
-    pub fn exit_current(&mut self, frame: &mut TrapFrame) -> Result<(), NoProcessLeft> {
-        self.processes[self.current] = None;
-        self.resume_next(frame)
+    /// If no process was added, or if the current process has exited.
+    pub fn exit_current(&mut self, frame: &mut TrapFrame) -> Result<Process, NoProcessLeft> {
+        let exited = self.processes[self.current]
+            .take()
+            .expect("the current process has not exited");
+        self.resume_next(frame)?;
+        Ok(exited)
     }
 
     /// Makes the first process still in the table after the current one, in round-robin order,

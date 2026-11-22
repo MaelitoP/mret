@@ -15,6 +15,7 @@ struct FreePage {
 
 pub struct Allocator {
     head: Option<NonNull<FreePage>>,
+    free_count: usize,
     free_ram: Range<usize>,
 }
 
@@ -28,6 +29,7 @@ impl Allocator {
     const fn empty() -> Self {
         Self {
             head: None,
+            free_count: 0,
             free_ram: 0..0,
         }
     }
@@ -44,6 +46,7 @@ impl Allocator {
         let start = (&raw const _free_ram_start).addr();
         let mut allocator = Self {
             head: None,
+            free_count: 0,
             free_ram: start..ram_end - ram_end % PAGE_SIZE,
         };
         // Pushed from the top down, so pages are handed out in ascending order.
@@ -68,6 +71,7 @@ impl Allocator {
             self.head = page.read().next;
             page.cast::<u8>().write_bytes(0, PAGE_SIZE);
         }
+        self.free_count -= 1;
         Some(page.cast())
     }
 
@@ -89,5 +93,11 @@ impl Allocator {
         // SAFETY: the caller hands over a whole page, which is aligned for a `FreePage`.
         unsafe { page.write(FreePage { next: self.head }) };
         self.head = Some(page);
+        self.free_count += 1;
+    }
+
+    /// The number of pages `alloc` can still return.
+    pub fn free_count(&self) -> usize {
+        self.free_count
     }
 }

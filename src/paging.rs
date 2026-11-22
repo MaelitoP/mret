@@ -109,8 +109,13 @@ impl Entry {
         self.0 >> PTE_PPN_SHIFT << PAGE_SHIFT
     }
 
-    fn child(self) -> *mut Entry {
-        ptr::with_exposed_provenance_mut(self.paddr())
+    fn child(self) -> NonNull<Entry> {
+        self.page().cast()
+    }
+
+    fn page(self) -> NonNull<u8> {
+        NonNull::new(ptr::with_exposed_provenance_mut(self.paddr()))
+            .expect("no entry points at address 0")
     }
 }
 
@@ -118,25 +123,17 @@ fn index(vaddr: usize, level: usize) -> usize {
     (vaddr >> (PAGE_SHIFT + INDEX_BITS * level)) & (ENTRIES_PER_TABLE - 1)
 }
 
-/// A tree of Sv39 page tables. Its tables come from `page::Allocator` and are never freed.
-pub struct AddressSpace {
-    root: NonNull<Entry>,
-}
+/// The kernel's address space: the identity mapping whose tables every process shares. Its
+/// tables are never freed.
+pub struct KernelSpace(AddressSpace);
 
-// SAFETY: once `AddressSpace::kernel` has returned, a space only writes its own root and the
-// tables under `USER_ROOT_INDEX`: `map` asserts that for user mappings, and `process` asserts
-// that a new root starts with that entry empty, so those tables belong to one space. The
-// shared kernel tables are never written again, and their leaves have A and D set, so the
-// hart does not write them either.
-unsafe impl Send for AddressSpace {}
-
-impl AddressSpace {
+impl KernelSpace {
     /// Identity-maps the kernel image (text read/execute, rodata read-only, the rest read/write),
     /// the rest of RAM, and the UART, PLIC and test device blocks of `platform`. The guard page
     /// under the kernel stack stays unmapped.
-    pub fn kernel(pages: &mut page::Allocator, platform: &Platform) -> Result<Self, OutOfMemory> {
+    pub fn new(pages: &mut page::Allocator, platform: &Platform) -> Result<Self, OutOfMemory> {
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
-        let mut space = Self { root };
+        let mut space = AddressSpace { root };
         let text_start = (&raw const _text_start).addr();
         let rodata_start = (&raw const _rodata_start).addr();
         let data_start = (&raw const _data_start).addr();
@@ -157,26 +154,85 @@ impl AddressSpace {
         {
             space.identity_map(pages, mmio.clone(), Permissions::ReadWrite)?;
         }
-        Ok(space)
+        Ok(Self(space))
     }
 
+    /// Points `satp` at this address space, which turns paging on if it was off.
+    ///
+    /// # Safety
+    ///
+    /// As for `AddressSpace::activate`.
+    ///
+    /// # Panics
+    ///
+    /// As for `AddressSpace::activate`.
+    pub unsafe fn activate(&self) {
+        // SAFETY: the caller guarantees it.
+        unsafe { self.0.activate() };
+    }
+}
+
+/// A tree of Sv39 page tables that owns its root: a process's address space, or, inside
+/// `KernelSpace`, the kernel's. `map_user`, `read_user` and `free` are for a process's space:
+/// `KernelSpace` hides them. It has no `Drop`: a space dropped without `free` leaks its pages.
+pub struct AddressSpace {
+    root: NonNull<Entry>,
+}
+
+// SAFETY: once `KernelSpace::new` has returned, a space only writes its own root and the
+// tables under `USER_ROOT_INDEX`: `map` asserts that for user mappings, and `process` asserts
+// that a new root starts with that entry empty, so those tables belong to one space. The
+// shared kernel tables are never written again, and their leaves have A and D set, so the
+// hart does not write them either. `free` only checks the `satp` of the hart it runs on: a
+// second hart needs a record of where a space is active, or a shootdown, first.
+unsafe impl Send for AddressSpace {}
+
+impl AddressSpace {
     /// Builds the address space of a process from `kernel`, the kernel's address space: the root
     /// is new, the tables below it are shared, and no user page is mapped yet.
     ///
     /// # Panics
     ///
     /// If `kernel` maps anything in the user range.
-    pub fn process(kernel: &Self, pages: &mut page::Allocator) -> Result<Self, OutOfMemory> {
+    pub fn process(kernel: &KernelSpace, pages: &mut page::Allocator) -> Result<Self, OutOfMemory> {
+        let kernel_root = kernel.0.root;
         // SAFETY: the kernel's root is a whole page of initialized entries.
-        let user_entry = unsafe { kernel.root.add(USER_ROOT_INDEX).read() };
+        let user_entry = unsafe { kernel_root.add(USER_ROOT_INDEX).read() };
         assert!(
             !user_entry.is_valid(),
             "the kernel's address space maps user pages"
         );
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
         // SAFETY: both roots are whole pages, and `root` is a new page.
-        unsafe { root.copy_from_nonoverlapping(kernel.root, ENTRIES_PER_TABLE) };
+        unsafe { root.copy_from_nonoverlapping(kernel_root, ENTRIES_PER_TABLE) };
         Ok(Self { root })
+    }
+
+    /// Returns to `pages` every page this space owns: its user pages, the tables that map them
+    /// and its root. The tables it shares with the kernel are not touched.
+    ///
+    /// # Panics
+    ///
+    /// If `satp` holds this space.
+    pub fn free(self, pages: &mut page::Allocator) {
+        let active: usize;
+        // SAFETY: reading `satp` changes nothing.
+        unsafe { asm!("csrr {}, satp", out(reg) active, options(nomem, nostack)) };
+        // After boot, `satp` only moves through `activate`, whose second `sfence.vma` flushes the
+        // translations of the space it leaves.
+        assert_ne!(active, self.satp(), "free of the active address space");
+        // SAFETY: the root is a whole page of initialized entries.
+        let user_entry = unsafe { self.root.add(USER_ROOT_INDEX).read() };
+        if user_entry.is_valid() {
+            assert!(user_entry.is_table(), "leaf in a root table");
+            // SAFETY: `process` starts a root with this entry empty, so `map` allocated the table
+            // for this space alone, and no translation through it is live on this hart, the only
+            // one: see the assertion above.
+            unsafe { free_table(pages, user_entry.child(), LEVELS - 2) };
+        }
+        // SAFETY: `process` took the root from `pages`, `satp` does not hold it, and `self` is
+        // consumed.
+        unsafe { pages.free(self.root.cast()) };
     }
 
     fn identity_map(
@@ -193,7 +249,7 @@ impl AddressSpace {
     }
 
     /// Maps a new zeroed page at `vaddr` for U-mode and returns it. S-mode faults on `vaddr`; the
-    /// kernel reaches the page through the returned pointer.
+    /// kernel reaches the page through the returned pointer, until the space is given to `free`.
     ///
     /// # Panics
     ///
@@ -207,7 +263,11 @@ impl AddressSpace {
     ) -> Result<NonNull<u8>, OutOfMemory> {
         let page = pages.alloc().ok_or(OutOfMemory)?;
         let paddr = page.expose_provenance().get();
-        self.map(pages, vaddr, paddr, permissions, Privilege::User)?;
+        if let Err(error) = self.map(pages, vaddr, paddr, permissions, Privilege::User) {
+            // SAFETY: `page` comes from `alloc` above and was not mapped.
+            unsafe { pages.free(page) };
+            return Err(error);
+        }
         Ok(page)
     }
 
@@ -247,7 +307,7 @@ impl AddressSpace {
                 unsafe { entry.write(next) };
             }
             // `map` never writes a leaf above level 0, so a valid entry here points to a table.
-            table = next.child();
+            table = next.child().as_ptr();
         }
         // SAFETY: `table` is a level 0 table reached through valid entries.
         let entry = unsafe { table.add(index(vaddr, 0)) };
@@ -311,7 +371,7 @@ impl AddressSpace {
             if !entry.is_table() {
                 return None;
             }
-            table = entry.child();
+            table = entry.child().as_ptr();
         }
         // SAFETY: `table` is a level 0 table reached through table entries.
         let leaf = unsafe { table.add(index(vaddr, 0)).read() };
@@ -353,4 +413,32 @@ impl AddressSpace {
     pub fn satp(&self) -> usize {
         SATP_MODE_SV39 | self.root.addr().get() >> PAGE_SHIFT
     }
+}
+
+/// Frees the pages `table` maps, the tables under it, then `table` itself.
+///
+/// # Safety
+///
+/// `table` must be a table of level `level` that one address space owns, with everything it
+/// reaches, and no hart may translate through it again.
+unsafe fn free_table(pages: &mut page::Allocator, table: NonNull<Entry>, level: usize) {
+    for slot in 0..ENTRIES_PER_TABLE {
+        // SAFETY: `table` is a whole page of initialized entries.
+        let entry = unsafe { table.add(slot).read() };
+        if !entry.is_valid() {
+            continue;
+        }
+        if level == 0 {
+            assert!(entry.0 & PTE_USER != 0, "kernel page in a user table");
+            // SAFETY: `map_user` allocated a page for each user leaf, which nothing else maps.
+            unsafe { pages.free(entry.page()) };
+        } else {
+            assert!(entry.is_table(), "leaf above level 0");
+            // SAFETY: `map` allocated the table for this entry alone.
+            unsafe { free_table(pages, entry.child(), level - 1) };
+        }
+    }
+    // After the loop: `free` overwrites the first entry with its list link.
+    // SAFETY: the caller owns `table`, and nothing reads it again.
+    unsafe { pages.free(table.cast()) };
 }

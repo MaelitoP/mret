@@ -1,5 +1,6 @@
 use abi::Error;
 
+use crate::page;
 use crate::paging::BadAddress;
 use crate::scheduler::SCHEDULER;
 use crate::test_device::{self, ExitCode};
@@ -57,16 +58,22 @@ fn write(pointer: usize, length: usize) -> Result<usize, Error> {
     Ok(bytes.len())
 }
 
-/// Ends the current process with the status in `a0`. When it was the last one, powers off.
+/// Ends the current process with the status in `a0` and frees its memory. When it was the last
+/// one, powers off without freeing it: `satp` still holds its address space.
 fn exit(frame: &mut TrapFrame) {
     let mut scheduler = SCHEDULER.lock();
-    println!(
-        "process {} exited with status {}",
-        scheduler.current_index(),
-        frame.a0() as isize
-    );
-    if scheduler.exit_current(frame).is_err() {
+    let index = scheduler.current_index();
+    println!("process {index} exited with status {}", frame.a0() as isize);
+    let Ok(exited) = scheduler.exit_current(frame) else {
         println!("no process left");
         test_device::power_off(ExitCode::Success);
-    }
+    };
+    drop(scheduler);
+    let returned = exited.free(&mut page::ALLOCATOR.lock());
+    let verdict = if returned {
+        "returned"
+    } else {
+        "did not return"
+    };
+    println!("process {index} {verdict} every page it took");
 }

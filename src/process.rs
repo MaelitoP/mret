@@ -1,6 +1,6 @@
 use crate::elf::Elf;
 use crate::page;
-use crate::paging::{AddressSpace, BadAddress, OutOfMemory};
+use crate::paging::{AddressSpace, BadAddress, KernelSpace, OutOfMemory};
 use crate::trap::TrapFrame;
 use crate::user;
 
@@ -8,29 +8,50 @@ use crate::user;
 pub struct Process {
     address_space: AddressSpace,
     frame: TrapFrame,
+    page_count: usize,
 }
 
 impl Process {
-    /// Builds an address space that shares the mappings of `kernel`, the space built by
-    /// `AddressSpace::kernel`, and loads `program` into it with `text`, which the program writes
-    /// (see `user::load`).
+    /// Builds an address space that shares the mappings of `kernel` and loads `program` into it
+    /// with `text`, which the program writes (see `user::load`). When it fails, every page it took
+    /// is back in `pages`.
     ///
     /// # Panics
     ///
     /// If `kernel` maps anything in the user range, if a segment of `program` is outside
     /// `user::SEGMENT_RANGE`, or if `text` is larger than half a page.
     pub fn new(
-        kernel: &AddressSpace,
+        kernel: &KernelSpace,
         pages: &mut page::Allocator,
         program: &Elf,
         text: &[u8],
     ) -> Result<Self, OutOfMemory> {
+        let free_before = pages.free_count();
         let mut address_space = AddressSpace::process(kernel, pages)?;
-        let frame = user::load(&mut address_space, pages, program, text)?;
-        Ok(Self {
-            address_space,
-            frame,
-        })
+        match user::load(&mut address_space, pages, program, text) {
+            Ok(frame) => Ok(Self {
+                address_space,
+                frame,
+                page_count: free_before - pages.free_count(),
+            }),
+            Err(error) => {
+                address_space.free(pages);
+                Err(error)
+            }
+        }
+    }
+
+    /// Returns the process's pages and page tables to `pages`, and whether `pages` got back as
+    /// many pages as `new` took.
+    ///
+    /// # Panics
+    ///
+    /// If `satp` holds this process's address space.
+    #[must_use]
+    pub fn free(self, pages: &mut page::Allocator) -> bool {
+        let free_before = pages.free_count();
+        self.address_space.free(pages);
+        pages.free_count() - free_before == self.page_count
     }
 
     /// The value `satp` holds while this process runs.
@@ -57,11 +78,12 @@ impl Process {
     ///
     /// # Safety
     ///
-    /// The process must have been built from the kernel's address space (`AddressSpace::kernel`),
+    /// The process must have been built from the kernel's address space (`KernelSpace::new`),
     /// which must be the one the kernel was running in when it entered the first process.
     pub unsafe fn resume(&self) -> TrapFrame {
         // SAFETY: the caller guarantees that this space holds every mapping of the kernel's at
-        // the same addresses. Nothing maps into it or frees it afterwards.
+        // the same addresses. Nothing maps into it afterwards, and `free` refuses the space `satp`
+        // holds.
         unsafe { self.address_space.activate() };
         self.frame
     }

@@ -65,7 +65,7 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
     // SAFETY: the caller guarantees the blob.
     let tree = unsafe { DeviceTree::from_addr(dtb) }?;
     let uart = tree.mmio("ns16550a")?;
-    // SAFETY: the tree describes this machine, and `AddressSpace::kernel` maps `Platform::uart`.
+    // SAFETY: the tree describes this machine, and `KernelSpace::new` maps `Platform::uart`.
     unsafe { uart::init(uart.start) };
     let test_device = tree.mmio("sifive,test0")?;
     // SAFETY: as for the UART, with `Platform::test_device`.
@@ -118,8 +118,8 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     // it stays reachable for as long as `ALLOCATOR` is used.
     *pages = unsafe { page::Allocator::new(ram.end, platform.device_tree.clone()) };
     demonstrate_pages(&mut pages);
-    let kernel_space = paging::AddressSpace::kernel(&mut pages, &platform)
-        .expect("free RAM holds the page tables");
+    let kernel_space =
+        paging::KernelSpace::new(&mut pages, &platform).expect("free RAM holds the page tables");
     // SAFETY: `kernel_space` identity-maps the kernel image, all of RAM except the guard page
     // under the kernel stack, and the UART, PLIC and test device blocks and the block device's slot,
     // which is everything the kernel touches.
