@@ -2,6 +2,8 @@ use core::fmt::{self, Write};
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::lock::InterruptLock;
+
 const RBR: usize = 0;
 const THR: usize = 0;
 const IER: usize = 1;
@@ -12,11 +14,46 @@ const IER_RX_AVAILABLE: u8 = 1 << 0;
 const LSR_DATA_READY: u8 = 1 << 0;
 const LSR_THR_EMPTY: u8 = 1 << 5;
 
-const BACKSPACE: u8 = 0x08;
-const DELETE: u8 = 0x7f;
+const INPUT_CAPACITY: usize = 256;
 
 /// 0 until `init`: there is no console yet, and no device is at address 0.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The innermost lock with the block driver's: nothing is locked while it is held, and it is
+/// never held across a wait.
+static INPUT: InterruptLock<Input> = InterruptLock::new(Input::new());
+
+/// The bytes received and not read yet, oldest first.
+struct Input {
+    bytes: [u8; INPUT_CAPACITY],
+    start: usize,
+    length: usize,
+}
+
+impl Input {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; INPUT_CAPACITY],
+            start: 0,
+            length: 0,
+        }
+    }
+
+    /// Drops `byte` when `INPUT_CAPACITY` bytes are waiting.
+    fn push(&mut self, byte: u8) {
+        if self.length < INPUT_CAPACITY {
+            self.bytes[(self.start + self.length) % INPUT_CAPACITY] = byte;
+            self.length += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        self.length = self.length.checked_sub(1)?;
+        let byte = self.bytes[self.start];
+        self.start = (self.start + 1) % INPUT_CAPACITY;
+        Some(byte)
+    }
+}
 
 fn reg(offset: usize) -> *mut u8 {
     ptr::with_exposed_provenance_mut(BASE.load(Ordering::Relaxed) + offset)
@@ -56,22 +93,26 @@ fn try_get() -> Option<u8> {
     (read(LSR) & LSR_DATA_READY != 0).then(|| read(RBR))
 }
 
-// The interrupt is level-triggered: it stays asserted until the receive FIFO is empty.
+// The interrupt is level-triggered: it stays asserted until the receive FIFO is empty, so a
+// byte the buffer has no room for is still read.
 pub fn handle_interrupt() {
+    let mut input = INPUT.lock();
     while let Some(byte) = try_get() {
-        match byte {
-            b'\r' => {
-                put(b'\r');
-                put(b'\n');
-            }
-            BACKSPACE | DELETE => {
-                put(BACKSPACE);
-                put(b' ');
-                put(BACKSPACE);
-            }
-            _ => put(byte),
-        }
+        input.push(byte);
     }
+}
+
+/// Moves the oldest bytes received to the start of `destination` and returns how many: fewer
+/// than its length when no more has arrived.
+pub fn read_input(destination: &mut [u8]) -> usize {
+    let mut input = INPUT.lock();
+    let mut count = 0;
+    for slot in destination {
+        let Some(byte) = input.pop() else { break };
+        *slot = byte;
+        count += 1;
+    }
+    count
 }
 
 fn put_bytes(bytes: &[u8]) {

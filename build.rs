@@ -19,6 +19,7 @@ fn main() {
     let programs = build_user_programs();
     let user = fs::read(programs.join("user")).unwrap();
     let second = fs::read(programs.join("second")).unwrap();
+    let shell = fs::read(programs.join("shell")).unwrap();
     let truncated = user
         .get(..TRUNCATED_SIZE)
         .expect("the segments of user start on its file's second page");
@@ -26,6 +27,7 @@ fn main() {
         ("hello.txt", HELLO),
         ("user", &user),
         ("second", &second),
+        ("shell", &shell),
         ("truncated", truncated),
     ]);
 }

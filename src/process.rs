@@ -9,6 +9,7 @@ pub struct Process {
     address_space: AddressSpace,
     frame: TrapFrame,
     page_count: usize,
+    is_shell: bool,
 }
 
 impl Process {
@@ -36,8 +37,8 @@ impl Process {
 
     /// Builds the process that takes this one's place when it runs the program in `file`, with an
     /// empty text: a new address space with the same kernel mappings, as `new` builds from the
-    /// kernel's. This process is not changed, and when it fails, every page it took is back in
-    /// `pages`.
+    /// kernel's. The caller says whether that program is the shell. This process is not changed,
+    /// and when it fails, every page it took is back in `pages`.
     ///
     /// # Errors
     ///
@@ -46,10 +47,14 @@ impl Process {
         &self,
         pages: &mut page::Allocator,
         file: &File,
+        is_shell: bool,
     ) -> Result<Self, user::Error> {
         let free_before = pages.free_count();
         let address_space = self.address_space.empty_sibling(pages)?;
-        Self::load(address_space, free_before, pages, file, &[])
+        Self::load(address_space, free_before, pages, file, &[]).map(|process| Self {
+            is_shell,
+            ..process
+        })
     }
 
     /// `free_before` is the count of free pages before `address_space` took its root.
@@ -65,6 +70,7 @@ impl Process {
                 address_space,
                 frame,
                 page_count: free_before - pages.free_count(),
+                is_shell: false,
             }),
             Err(error) => {
                 address_space.free(pages);
@@ -100,6 +106,31 @@ impl Process {
     /// `BadAddress` if a byte of the range is not on a readable user page of this process.
     pub fn read_user(&self, source: usize, destination: &mut [u8]) -> Result<(), BadAddress> {
         self.address_space.read_user(source, destination)
+    }
+
+    /// Copies `source` to user address `destination`, as `AddressSpace::write_user` does.
+    ///
+    /// # Errors
+    ///
+    /// `BadAddress` if a byte of the range is not on a writable user page of this process.
+    pub fn write_user(&self, destination: usize, source: &[u8]) -> Result<(), BadAddress> {
+        self.address_space.write_user(destination, source)
+    }
+
+    /// Checks that `write_user` would accept `length` bytes at user address `start`, as
+    /// `AddressSpace::check_write_user` does.
+    ///
+    /// # Errors
+    ///
+    /// `BadAddress` if one of the `length` bytes at user address `start` is not on a writable
+    /// user page of this process.
+    pub fn check_write_user(&self, start: usize, length: usize) -> Result<(), BadAddress> {
+        self.address_space.check_write_user(start, length)
+    }
+
+    /// Whether the program is the shell: the kernel does not start another when it exits.
+    pub fn is_shell(&self) -> bool {
+        self.is_shell
     }
 
     /// Records `frame`, the state U-mode was interrupted in, as where this process resumes.

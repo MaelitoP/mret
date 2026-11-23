@@ -173,7 +173,7 @@ impl KernelSpace {
 }
 
 /// A tree of Sv39 page tables that owns its root: a process's address space, or, inside
-/// `KernelSpace`, the kernel's. `map_user`, `read_user` and `free` are for a process's space:
+/// `KernelSpace`, the kernel's. `map_user`, `read_user`, `write_user` and `free` are for a process's space:
 /// `KernelSpace` hides them. It has no `Drop`: a space dropped without `free` leaks its pages.
 pub struct AddressSpace {
     root: NonNull<Entry>,
@@ -342,10 +342,7 @@ impl AddressSpace {
         let mut vaddr = source;
         let mut rest = destination;
         while !rest.is_empty() {
-            let paddr = self
-                .translate_user(vaddr, Permissions::Read)
-                .ok_or(BadAddress)?;
-            let len = rest.len().min(PAGE_SIZE - vaddr % PAGE_SIZE);
+            let (paddr, len) = self.user_chunk(vaddr, rest.len(), Permissions::Read)?;
             let (chunk, tail) = mem::take(&mut rest).split_at_mut(len);
             // SAFETY: `paddr..paddr + len` is inside one user page, which `map_user` took from
             // `page::ALLOCATOR`: free RAM, identity-mapped in every address space. No reference to
@@ -362,6 +359,62 @@ impl AddressSpace {
             rest = tail;
         }
         Ok(())
+    }
+
+    /// Copies `source` to user virtual address `destination`, as `read_user` copies from one. A
+    /// `source` of length 0 writes nothing and checks nothing.
+    ///
+    /// # Errors
+    ///
+    /// `BadAddress` if a byte of the range is not on a writable user page of this space. Part of
+    /// `source` may then be written.
+    pub fn write_user(&self, destination: usize, source: &[u8]) -> Result<(), BadAddress> {
+        let mut vaddr = destination;
+        let mut rest = source;
+        while !rest.is_empty() {
+            let (paddr, len) = self.user_chunk(vaddr, rest.len(), Permissions::ReadWrite)?;
+            let (chunk, tail) = rest.split_at(len);
+            // SAFETY: as in `read_user`, with the user page as the destination. `Elf::parse`
+            // refuses a segment that is writable and executable, so no `fence.i` is needed.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    ptr::with_exposed_provenance_mut(paddr),
+                    len,
+                )
+            };
+            vaddr += len;
+            rest = tail;
+        }
+        Ok(())
+    }
+
+    /// Checks what `write_user` checks for `length` bytes at `start`, and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `BadAddress` if a byte of the range is not on a writable user page of this space.
+    pub fn check_write_user(&self, start: usize, length: usize) -> Result<(), BadAddress> {
+        let mut vaddr = start;
+        let mut rest = length;
+        while rest > 0 {
+            let (_, len) = self.user_chunk(vaddr, rest, Permissions::ReadWrite)?;
+            vaddr += len;
+            rest -= len;
+        }
+        Ok(())
+    }
+
+    /// The physical address of user address `vaddr`, and how many of the `length` bytes from
+    /// there are on its page.
+    fn user_chunk(
+        &self,
+        vaddr: usize,
+        length: usize,
+        permissions: Permissions,
+    ) -> Result<(usize, usize), BadAddress> {
+        let paddr = self.translate_user(vaddr, permissions).ok_or(BadAddress)?;
+        Ok((paddr, length.min(PAGE_SIZE - vaddr % PAGE_SIZE)))
     }
 
     /// The physical address `vaddr` maps to, if its page is a user page that allows `permissions`.

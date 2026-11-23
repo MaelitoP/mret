@@ -7,6 +7,8 @@ With --no-disk, QEMU runs without the disk: the kernel must say so in place of t
 lines and of everything after them, since it has no program to run. With --no-filesystem, the disk
 is as large but holds only zeroes: the kernel must say so in place of the filesystem's lines, and
 that it has no program to run in place of the processes' lines.
+
+When the shell prompts, the script types COMMANDS.
 """
 
 import difflib
@@ -16,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 
 TIMEOUT_SECONDS = 120
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -29,6 +32,9 @@ LINES_FROM_BLOCK_DEVICE = r"(?ms)^virtio block device at .*"
 LINES_FROM_PROCESSES = r"(?ms)^created process .*"
 NO_FILESYSTEM_LINE = "no filesystem: bad magic\n"
 FILESYSTEM_LINES = r"(?m)^filesystem: .*\n(?:.*\n)*?missing: .*\n"
+PROMPT = "\n> "
+# An empty line, and Enter as a terminal sends it.
+COMMANDS = "\nsecond\rmissing\nexit\n"
 
 
 def main():
@@ -63,27 +69,36 @@ def boot(arguments, disk, expected):
     if disk is not None:
         environment[DISK_VARIABLE] = disk
     command = ["cargo", "run", "--features", "boot-test", *arguments]
-    # -icount ties guest time to executed instructions, so the processes exit before the first
-    # timer tick whatever the host's speed, but for the waits on the disk: see "Boot test" in
-    # ARCHITECTURE.md.
+    # -icount ties guest time to executed instructions, so the two processes of the boot exit
+    # before the first timer tick switches between them, whatever the host's speed, but for the
+    # waits on the disk: see "Boot test" in ARCHITECTURE.md.
     # -m is not QEMU's default 128M, so the kernel must read the RAM size from the device tree.
     command += ["--", "-icount", "shift=7", "-m", "256M"]
     process = subprocess.Popen(
         command,
         cwd=ROOT,
         env=environment,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
         errors="replace",
     )
+    timed_out = threading.Event()
+
     # `cargo run` replaces itself with the runner, and the runner with QEMU, so killing the
-    # process kills QEMU.
-    try:
-        output, _ = process.communicate(timeout=TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
+    # process kills QEMU, which ends the reads of its output.
+    def kill():
+        timed_out.set()
         process.kill()
-        output, _ = process.communicate()
+
+    watchdog = threading.Timer(TIMEOUT_SECONDS, kill)
+    watchdog.start()
+    try:
+        with process:
+            output = converse(process)
+    finally:
+        watchdog.cancel()
+    if timed_out.is_set():
         return fail(f"no power-off after {TIMEOUT_SECONDS} s", output)
 
     # Addresses depend on the size of the kernel image.
@@ -101,6 +116,22 @@ def boot(arguments, disk, expected):
         return fail(f"exit code {process.returncode}, expected 0", output)
     print("boot test: ok")
     return 0
+
+
+def converse(process):
+    """Returns the console output, having typed COMMANDS once the shell prompted.
+
+    Not before: QEMU's UART drops what it received when the kernel sets it up.
+    """
+    output = ""
+    while not output.endswith(PROMPT):
+        character = process.stdout.read(1)
+        if not character:
+            return output
+        output += character
+    process.stdin.write(COMMANDS)
+    process.stdin.flush()
+    return output + process.stdout.read()
 
 
 def fail(reason, output):

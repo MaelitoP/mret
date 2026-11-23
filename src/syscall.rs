@@ -11,6 +11,8 @@ use crate::uart::{self, println};
 use crate::user;
 
 const WRITE_BUFFER_SIZE: usize = 256;
+const READ_BUFFER_SIZE: usize = 256;
+const SHELL: &str = "shell";
 
 impl From<BadAddress> for Error {
     fn from(_: BadAddress) -> Self {
@@ -60,6 +62,10 @@ pub fn handle(frame: &mut TrapFrame) {
                 return_result(frame, Err(error));
             }
         }
+        abi::READ => {
+            let result = read(frame.a0(), frame.a1());
+            return_result(frame, result);
+        }
         _ => return_result(frame, Err(Error::UnknownSystemCall)),
     }
 }
@@ -90,13 +96,37 @@ fn write(pointer: usize, length: usize) -> Result<usize, Error> {
     Ok(bytes.len())
 }
 
-/// Ends the current process with the status in `a0` and frees its memory. When it was the last
-/// one, powers off without freeing it: `satp` still holds its address space.
+/// Moves bytes received on the console to user address `pointer`, at most `length` and at most
+/// `READ_BUFFER_SIZE` of them, and returns how many: 0 when none has arrived, since it never
+/// waits. The range it may write is checked first, so a call that fails takes no byte.
+fn read(pointer: usize, length: usize) -> Result<usize, Error> {
+    let mut buffer = [0; READ_BUFFER_SIZE];
+    let bytes = &mut buffer[..length.min(READ_BUFFER_SIZE)];
+    let scheduler = SCHEDULER.lock();
+    let process = scheduler.current();
+    process.check_write_user(pointer, bytes.len())?;
+    let count = uart::read_input(bytes);
+    process.write_user(pointer, &bytes[..count])?;
+    Ok(count)
+}
+
+/// Ends the current process with the status in `a0` and frees its memory. The last process is
+/// replaced with the shell instead, unless it is the shell or the shell cannot be loaded: the
+/// kernel then powers off without freeing it, since `satp` still holds its address space.
 fn exit(frame: &mut TrapFrame) {
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index();
     println!("process {index} exited with status {}", frame.a0() as isize);
     let Ok(exited) = scheduler.exit_current(frame) else {
+        let is_shell = scheduler.current().is_shell();
+        drop(scheduler);
+        if !is_shell {
+            println!("no process left, starting {SHELL}");
+            let Err(error) = replace_program(SHELL.as_bytes(), frame) else {
+                return;
+            };
+            println!("{SHELL}: {error}");
+        }
         println!("no process left");
         test_device::power_off(ExitCode::Success);
     };
@@ -106,25 +136,37 @@ fn exit(frame: &mut TrapFrame) {
 }
 
 /// Replaces the program of the current process with the one in the file whose name is the `a1`
-/// bytes at user address `a0`, and frees the memory of the old one. `frame` becomes the state the
-/// new program starts from, with an empty text.
+/// bytes at user address `a0`, as `replace_program` does.
 ///
 /// # Errors
 ///
-/// `BadAddress` if the name is not readable, `NotFound` if no file has it (a name longer than
-/// `NAME_SIZE` is not read), and what the load fails with. The process and `frame` are then
-/// unchanged, and every page the new program took was freed.
+/// `BadAddress` if the name is not readable, `NotFound` if it is longer than `NAME_SIZE`, without
+/// reading it, and what `replace_program` fails with.
 fn exec(frame: &mut TrapFrame) -> Result<(), Error> {
     let mut buffer = [0; NAME_SIZE];
     let name = buffer.get_mut(..frame.a1()).ok_or(Error::NotFound)?;
     SCHEDULER.lock().current().read_user(frame.a0(), name)?;
+    replace_program(name, frame)
+}
+
+/// Replaces the program of the current process with the one in the file `name`, and frees the
+/// memory of the old one. `frame` becomes the state the new program starts from, with an empty
+/// text.
+///
+/// # Errors
+///
+/// `NotFound` if no file has the name, and what the load fails with. The process and `frame` are
+/// then unchanged, and every page the new program took was freed.
+fn replace_program(name: &[u8], frame: &mut TrapFrame) -> Result<(), Error> {
     let filesystem = FILESYSTEM.lock().ok_or(Error::NotFound)?;
     let file = filesystem.find(name)?;
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index();
-    let replacement = scheduler
-        .current()
-        .replacement(&mut page::ALLOCATOR.lock(), &file)?;
+    let replacement = scheduler.current().replacement(
+        &mut page::ALLOCATOR.lock(),
+        &file,
+        name == SHELL.as_bytes(),
+    )?;
     // SAFETY: `replacement` built it from the current process, which `add` or an earlier
     // `replace_current` vouches for.
     let replaced = unsafe { scheduler.replace_current(replacement, frame) };

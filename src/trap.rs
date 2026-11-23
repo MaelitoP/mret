@@ -172,7 +172,6 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 csr_read!("sstatus") & SSTATUS_SPP == 0,
                 "timer interrupt taken in S-mode"
             );
-            println!("tick");
             timer::arm();
             scheduler::SCHEDULER.lock().switch(frame);
         }

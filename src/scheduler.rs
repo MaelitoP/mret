@@ -20,7 +20,7 @@ pub struct Scheduler {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NoProcessLeft;
+pub struct NoOtherProcess;
 
 impl Scheduler {
     const fn new() -> Self {
@@ -68,8 +68,8 @@ impl Scheduler {
             .as_mut()
             .expect("the current process has not exited")
             .suspend(frame);
-        self.resume_next(frame)
-            .expect("the current process is still in the table");
+        self.current = self.next_other().unwrap_or(self.current);
+        self.resume_current(frame);
     }
 
     /// Takes the current process out of the round-robin for good, without saving `frame`, makes
@@ -78,17 +78,19 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// `NoProcessLeft` if it was the last process. `frame` is unchanged, and the kernel must not
-    /// return to U-mode. `satp` still holds that process's address space, which is not freed.
+    /// `NoOtherProcess` if it is the last process. Nothing changed: it is still the current one,
+    /// and `satp` still holds its address space.
     ///
     /// # Panics
     ///
-    /// If no process was added, or if the current process has exited.
-    pub fn exit_current(&mut self, frame: &mut TrapFrame) -> Result<Process, NoProcessLeft> {
+    /// If the current process has exited while another is left.
+    pub fn exit_current(&mut self, frame: &mut TrapFrame) -> Result<Process, NoOtherProcess> {
+        let next = self.next_other().ok_or(NoOtherProcess)?;
         let exited = self.processes[self.current]
             .take()
             .expect("the current process has not exited");
-        self.resume_next(frame)?;
+        self.current = next;
+        self.resume_current(frame);
         Ok(exited)
     }
 
@@ -107,22 +109,21 @@ impl Scheduler {
         let replaced = self.processes[self.current]
             .replace(process)
             .expect("the current process has not exited");
-        // SAFETY: the caller guarantees what `add` requires of `process`.
-        *frame = unsafe { self.current().resume() };
+        self.resume_current(frame);
         replaced
     }
 
-    /// Makes the first process still in the table after the current one, in round-robin order,
-    /// current, and resumes it into `frame`. The current process comes last.
-    fn resume_next(&mut self, frame: &mut TrapFrame) -> Result<(), NoProcessLeft> {
+    /// The first slot after the current one, in round-robin order, that holds another process.
+    fn next_other(&self) -> Option<usize> {
         let count = self.processes.len();
-        self.current = (1..=count)
+        (1..count)
             .map(|step| (self.current + step) % count)
             .find(|&index| self.processes[index].is_some())
-            .ok_or(NoProcessLeft)?;
+    }
+
+    fn resume_current(&self, frame: &mut TrapFrame) {
         // SAFETY: `add` and `replace_current` guarantee where every process was built from.
         *frame = unsafe { self.current().resume() };
-        Ok(())
     }
 }
 

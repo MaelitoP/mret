@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 abi = { path = "../abi" }
+mretfs = { path = "../mretfs" }
 
 [lib]
 test = false
@@ -18,5 +19,10 @@ bench = false
 
 [[bin]]
 name = "second"
+test = false
+bench = false
+
+[[bin]]
+name = "shell"
 test = false
 bench = false

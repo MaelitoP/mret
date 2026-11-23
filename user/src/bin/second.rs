@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use user::{exit, system_call};
+use user::{exit, write};
 
 const TEXT: &[u8] = b"hello from the second program\n";
 
@@ -9,6 +9,5 @@ const TEXT: &[u8] = b"hello from the second program\n";
 /// line was not written whole.
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
-    let written = system_call(abi::WRITE, [TEXT.as_ptr().addr(), TEXT.len()]);
-    exit((written != TEXT.len() as isize).into())
+    exit((write(TEXT) != Ok(TEXT.len())).into())
 }

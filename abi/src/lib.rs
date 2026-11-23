@@ -13,6 +13,9 @@ pub const EXIT: usize = 3;
 /// `exec(name, length)`: replaces the process's program with the file of that name, and only
 /// returns when it fails.
 pub const EXEC: usize = 4;
+/// `read(pointer, length)`: moves bytes received on the console into the process's memory and
+/// returns how many, 0 when none has arrived yet. It never waits.
+pub const READ: usize = 5;
 /// Never assigned to a system call.
 pub const UNASSIGNED: usize = 0;
 
@@ -29,15 +32,44 @@ pub enum Error {
     OutOfMemory = -6,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl Error {
+    const ALL: [Self; 6] = [
+        Self::BadAddress,
+        Self::UnknownSystemCall,
+        Self::NotFound,
+        Self::NotExecutable,
+        Self::Io,
+        Self::OutOfMemory,
+    ];
+
+    /// The message `Display` prints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::BadAddress => "bad address",
             Self::UnknownSystemCall => "unknown system call",
             Self::NotFound => "file not found",
             Self::NotExecutable => "not an executable",
             Self::Io => "input/output error",
             Self::OutOfMemory => "out of memory",
-        })
+        }
+    }
+}
+
+/// Decodes the value a failed system call left in `a0`. The error is the value itself, when no
+/// `Error` has it as its discriminant.
+impl TryFrom<isize> for Error {
+    type Error = isize;
+
+    fn try_from(value: isize) -> Result<Self, isize> {
+        Self::ALL
+            .into_iter()
+            .find(|&error| error as isize == value)
+            .ok_or(value)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
