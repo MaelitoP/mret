@@ -10,6 +10,9 @@ pub const WRITE: usize = 1;
 pub const YIELD: usize = 2;
 /// `exit(status)`: ends the process, never returns.
 pub const EXIT: usize = 3;
+/// `exec(name, length)`: replaces the process's program with the file of that name, and only
+/// returns when it fails.
+pub const EXEC: usize = 4;
 /// Never assigned to a system call.
 pub const UNASSIGNED: usize = 0;
 
@@ -20,6 +23,10 @@ pub const UNASSIGNED: usize = 0;
 pub enum Error {
     BadAddress = -1,
     UnknownSystemCall = -2,
+    NotFound = -3,
+    NotExecutable = -4,
+    Io = -5,
+    OutOfMemory = -6,
 }
 
 impl fmt::Display for Error {
@@ -27,6 +34,10 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::BadAddress => "bad address",
             Self::UnknownSystemCall => "unknown system call",
+            Self::NotFound => "file not found",
+            Self::NotExecutable => "not an executable",
+            Self::Io => "input/output error",
+            Self::OutOfMemory => "out of memory",
         })
     }
 }

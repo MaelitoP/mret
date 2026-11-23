@@ -12,8 +12,8 @@ pub static SCHEDULER: InterruptLock<Scheduler> = InterruptLock::new(Scheduler::n
 /// then `None`.
 ///
 /// Every process was built by `Process::new` from the space `KernelSpace::new` returned,
-/// the one the kernel ran in before the first process: `add` requires it, `switch` and `run`
-/// rely on it.
+/// the one the kernel ran in before the first process, or by `Process::replacement` from such a
+/// process: `add` and `replace_current` require it, `switch` and `run` rely on it.
 pub struct Scheduler {
     processes: Vec<Option<Process>>,
     current: usize,
@@ -32,7 +32,8 @@ impl Scheduler {
 
     /// # Safety
     ///
-    /// `process` must have been built from the kernel's address space (`KernelSpace::new`).
+    /// `process` must have been built by `Process::new` from the kernel's address space
+    /// (`KernelSpace::new`), or by `Process::replacement` from a process that meets this requirement.
     ///
     /// # Panics
     ///
@@ -91,6 +92,26 @@ impl Scheduler {
         Ok(exited)
     }
 
+    /// Puts `process` in the current process's slot, under the same number, and makes it
+    /// current: `satp` holds its address space and `frame` the state it starts from. Returns the
+    /// process it replaced, whose address space `satp` no longer holds, so the caller can free it.
+    ///
+    /// # Safety
+    ///
+    /// As for `add`.
+    ///
+    /// # Panics
+    ///
+    /// If no process was added, or if the current process has exited.
+    pub unsafe fn replace_current(&mut self, process: Process, frame: &mut TrapFrame) -> Process {
+        let replaced = self.processes[self.current]
+            .replace(process)
+            .expect("the current process has not exited");
+        // SAFETY: the caller guarantees what `add` requires of `process`.
+        *frame = unsafe { self.current().resume() };
+        replaced
+    }
+
     /// Makes the first process still in the table after the current one, in round-robin order,
     /// current, and resumes it into `frame`. The current process comes last.
     fn resume_next(&mut self, frame: &mut TrapFrame) -> Result<(), NoProcessLeft> {
@@ -99,7 +120,7 @@ impl Scheduler {
             .map(|step| (self.current + step) % count)
             .find(|&index| self.processes[index].is_some())
             .ok_or(NoProcessLeft)?;
-        // SAFETY: `add` guarantees that every process was built from the kernel's address space.
+        // SAFETY: `add` and `replace_current` guarantee where every process was built from.
         *frame = unsafe { self.current().resume() };
         Ok(())
     }
@@ -117,9 +138,10 @@ impl Scheduler {
 /// If no process was added.
 pub unsafe fn run() -> ! {
     // The guard is dropped here: none may be alive across `enter_user`, which never returns.
-    // SAFETY: `add` guarantees that the process was built from the kernel's address space.
+    // SAFETY: `add` guarantees where the process was built from.
     let frame = unsafe { SCHEDULER.lock().current().resume() };
     // SAFETY: the caller guarantees `trap::init` and `sstatus.SIE`, and `Process::new` mapped the
-    // frame's entry point and stack in the space activated above.
+    // frame's entry point and stack in the space activated above, through `user::load`, which
+    // ends with a `fence.i`.
     unsafe { trap::enter_user(&frame) }
 }

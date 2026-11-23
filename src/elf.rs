@@ -12,6 +12,9 @@ const MACHINE_RISCV: u16 = 243;
 const HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
 const MAX_SEGMENTS: usize = 8;
+/// How many of a file's first bytes `Elf::parse` is given: the ELF header and the program headers
+/// must end inside them.
+pub const PREFIX_SIZE: usize = 1024;
 
 const HEADER_CLASS: usize = 4;
 const HEADER_DATA: usize = 5;
@@ -44,6 +47,7 @@ const FLAGS_ACCESS: u32 = FLAG_READ | FLAG_WRITE | FLAG_EXECUTE;
 #[derive(Debug)]
 pub enum Error {
     Truncated,
+    ProgramHeadersPastPrefix,
     BadMagic,
     UnsupportedFormat,
     UnsupportedType(u16),
@@ -61,6 +65,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated => f.write_str("a header or a segment is outside the file"),
+            Self::ProgramHeadersPastPrefix => write!(
+                f,
+                "the program headers end past the first {PREFIX_SIZE} bytes"
+            ),
             Self::BadMagic => f.write_str("not an ELF file"),
             Self::UnsupportedFormat => {
                 f.write_str("not a 64-bit little-endian ELF with 56-byte program headers")
@@ -81,18 +89,20 @@ impl fmt::Display for Error {
     }
 }
 
-/// A part of the program to map: `data` at `address`, then zeroes up to `end`.
+/// A part of the program to map: the `data_size` bytes at `offset` in the file go to `address`,
+/// then zeroes up to `end`.
 #[derive(Clone, Copy)]
-pub struct Segment<'a> {
+pub struct Segment {
     address: usize,
     end: usize,
-    data: &'a [u8],
+    offset: usize,
+    data_size: usize,
     permissions: Permissions,
 }
 
-impl<'a> Segment<'a> {
-    /// `None` for a segment that takes no memory.
-    fn parse(file: &'a [u8], header: &[u8]) -> Result<Option<Self>, Error> {
+impl Segment {
+    /// `None` for a segment that takes no memory. `file_size` is the size of the whole file.
+    fn parse(header: &[u8], file_size: u64) -> Result<Option<Self>, Error> {
         let memory_size = usize_at(header, PROGRAM_HEADER_MEMORY_SIZE)?;
         if memory_size == 0 {
             return Ok(None);
@@ -106,17 +116,19 @@ impl<'a> Segment<'a> {
             _ => return Err(Error::BadPermissions(flags)),
         };
         let offset = usize_at(header, PROGRAM_HEADER_OFFSET)?;
-        let file_size = usize_at(header, PROGRAM_HEADER_FILE_SIZE)?;
-        let data = offset
-            .checked_add(file_size)
-            .and_then(|end| file.get(offset..end))
-            .ok_or(Error::Truncated)?;
+        let data_size = usize_at(header, PROGRAM_HEADER_FILE_SIZE)?;
+        if offset
+            .checked_add(data_size)
+            .is_none_or(|end| end as u64 > file_size)
+        {
+            return Err(Error::Truncated);
+        }
         let address = usize_at(header, PROGRAM_HEADER_ADDRESS)?;
         let end = address
             .checked_add(memory_size)
             .ok_or(Error::MalformedSegment)?;
         if end.checked_next_multiple_of(PAGE_SIZE).is_none()
-            || file_size > memory_size
+            || data_size > memory_size
             || address % PAGE_SIZE != offset % PAGE_SIZE
         {
             return Err(Error::MalformedSegment);
@@ -124,18 +136,21 @@ impl<'a> Segment<'a> {
         Ok(Some(Self {
             address,
             end,
-            data,
+            offset,
+            data_size,
             permissions,
         }))
     }
 
-    pub fn address(&self) -> usize {
-        self.address
+    /// The addresses that hold the file's bytes. The rest of the segment is zeroes.
+    pub fn data_range(&self) -> Range<usize> {
+        self.address..self.address + self.data_size
     }
 
-    /// The bytes to copy to `address`. The rest of the segment is zeroes.
-    pub fn data(&self) -> &'a [u8] {
-        self.data
+    /// Where the byte that goes to the start of `data_range` is in the file. The bytes of the
+    /// whole range are inside the file.
+    pub fn offset(&self) -> usize {
+        self.offset
     }
 
     pub fn permissions(&self) -> Permissions {
@@ -149,19 +164,21 @@ impl<'a> Segment<'a> {
 }
 
 /// An ELF64 RISC-V executable that passed every check of `parse`.
-pub struct Elf<'a> {
+pub struct Elf {
     entry: usize,
-    segments: [Option<Segment<'a>>; MAX_SEGMENTS],
+    segments: [Option<Segment>; MAX_SEGMENTS],
 }
 
-impl<'a> Elf<'a> {
-    /// Reads `file`, which is not trusted, as a program whose segments must be mapped inside
-    /// `allowed`, a range of whole pages.
+impl Elf {
+    /// Reads `prefix`, the first `PREFIX_SIZE` bytes of a file of `file_size` bytes, or all of it
+    /// when it is shorter, as a program whose segments must be mapped inside `allowed`, a range of
+    /// whole pages. The file is not trusted.
     ///
     /// # Errors
     ///
-    /// If `file` is not a little-endian ELF64 executable for RISC-V, if it has a `PT_DYNAMIC`,
-    /// `PT_INTERP` or `PT_TLS` program header, or if a loadable segment:
+    /// If the file is not a little-endian ELF64 executable for RISC-V, if its program headers do
+    /// not end inside `prefix`, if it has a `PT_DYNAMIC`, `PT_INTERP` or `PT_TLS` program header,
+    /// or if a loadable segment:
     ///
     /// - has data outside the file, or more data than memory;
     /// - ends past the address space;
@@ -171,11 +188,11 @@ impl<'a> Elf<'a> {
     ///
     /// Also if more than 8 loadable segments take memory, or if the entry point is not in an
     /// executable one.
-    pub fn parse(file: &'a [u8], allowed: Range<usize>) -> Result<Self, Error> {
-        if !file.starts_with(MAGIC) {
+    pub fn parse(prefix: &[u8], file_size: u64, allowed: Range<usize>) -> Result<Self, Error> {
+        if !prefix.starts_with(MAGIC) {
             return Err(Error::BadMagic);
         }
-        let header = file.get(..HEADER_SIZE).ok_or(Error::Truncated)?;
+        let header = prefix.get(..HEADER_SIZE).ok_or(Error::Truncated)?;
         if header[HEADER_CLASS] != CLASS_64
             || header[HEADER_DATA] != DATA_LITTLE_ENDIAN
             || usize::from(u16_at(header, HEADER_PROGRAM_HEADER_SIZE)?) != PROGRAM_HEADER_SIZE
@@ -192,10 +209,16 @@ impl<'a> Elf<'a> {
         }
         let offset = usize_at(header, HEADER_PROGRAM_HEADERS_OFFSET)?;
         let count = usize::from(u16_at(header, HEADER_PROGRAM_HEADER_COUNT)?);
-        let program_headers = offset
+        let end = offset
             .checked_add(count * PROGRAM_HEADER_SIZE)
-            .and_then(|end| file.get(offset..end))
             .ok_or(Error::Truncated)?;
+        let Some(program_headers) = prefix.get(offset..end) else {
+            return Err(if end as u64 > file_size {
+                Error::Truncated
+            } else {
+                Error::ProgramHeadersPastPrefix
+            });
+        };
 
         let mut segments = [None; MAX_SEGMENTS];
         let mut free = segments.iter_mut();
@@ -208,7 +231,7 @@ impl<'a> Elf<'a> {
                 }
                 _ => continue,
             }
-            let Some(segment) = Segment::parse(file, program_header)? else {
+            let Some(segment) = Segment::parse(program_header, file_size)? else {
                 continue;
             };
             let page_range = segment.page_range();
@@ -238,7 +261,7 @@ impl<'a> Elf<'a> {
     }
 
     /// The loadable segments, by ascending address. No two share a page.
-    pub fn segments(&self) -> impl Iterator<Item = &Segment<'a>> {
+    pub fn segments(&self) -> impl Iterator<Item = &Segment> {
         self.segments.iter().flatten()
     }
 }

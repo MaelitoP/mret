@@ -1,55 +1,103 @@
+use core::arch::asm;
+use core::fmt;
 use core::ops::Range;
 use core::ptr;
+use core::slice;
 
-use crate::elf::Elf;
+use crate::elf::{self, Elf};
+use crate::filesystem::{self, File};
 use crate::page::{self, PAGE_SIZE};
 use crate::paging::{self, AddressSpace, OutOfMemory, Permissions};
 use crate::trap::TrapFrame;
 
-pub static PROGRAM: &[u8] = include_bytes!(env!("USER_ELF"));
-
 // The last page of the user range is never mapped: an access that runs past the stack faults.
-pub const STACK_TOP: usize = paging::USER_END - PAGE_SIZE;
+const STACK_TOP: usize = paging::USER_END - PAGE_SIZE;
 const STACK_BOTTOM: usize = STACK_TOP - PAGE_SIZE;
 /// Where a program's segments may be mapped: the user range below the stack page.
-pub const SEGMENT_RANGE: Range<usize> = paging::USER_START..STACK_BOTTOM;
+const SEGMENT_RANGE: Range<usize> = paging::USER_START..STACK_BOTTOM;
 
-/// Maps the pages of every segment of `program` with the segment's permissions and copies its
-/// data into them, maps one stack page below `STACK_TOP`, copies `text` to the top of the stack
-/// page, and returns the frame the program starts from: its entry point, the text's address and
-/// length in `a0` and `a1`, and the stack pointer below the text.
+#[derive(Debug)]
+pub enum Error {
+    File(filesystem::Error),
+    Format(elf::Error),
+    OutOfMemory,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(error) => write!(f, "{error}"),
+            Self::Format(error) => write!(f, "{error}"),
+            Self::OutOfMemory => f.write_str("out of memory"),
+        }
+    }
+}
+
+impl From<filesystem::Error> for Error {
+    fn from(error: filesystem::Error) -> Self {
+        Self::File(error)
+    }
+}
+
+impl From<elf::Error> for Error {
+    fn from(error: elf::Error) -> Self {
+        Self::Format(error)
+    }
+}
+
+impl From<OutOfMemory> for Error {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+/// Reads the program in `file`, an ELF executable that is not trusted, and checks it with
+/// `Elf::parse` before it maps anything. Then maps the pages of every segment with the segment's
+/// permissions and reads the segment's bytes from the file into them, maps one stack page below
+/// `STACK_TOP`, copies `text` to the top of the stack page, and returns the frame the program
+/// starts from: its entry point, the text's address and length in `a0` and `a1`, and the stack
+/// pointer below the text.
+///
+/// It waits for the disk as `virtio_block::read_sector` does, with `pages` borrowed all along.
+///
+/// # Errors
+///
+/// If the file cannot be read, is not an executable `Elf::parse` accepts inside `SEGMENT_RANGE`,
+/// or if `pages` runs out. `space` may then hold part of the program: the caller frees it.
 ///
 /// # Panics
 ///
-/// If a segment of `program` is outside `SEGMENT_RANGE`, if `space` already maps one of its pages
-/// or the stack page, or if `text` is larger than half a page.
+/// If `space` already maps one of the program's pages or the stack page, or if `text` is larger
+/// than half a page.
 pub fn load(
     space: &mut AddressSpace,
     pages: &mut page::Allocator,
-    program: &Elf,
+    file: &File,
     text: &[u8],
-) -> Result<TrapFrame, OutOfMemory> {
+) -> Result<TrapFrame, Error> {
     assert!(
         text.len() <= PAGE_SIZE / 2,
         "user text is larger than half a page"
     );
+    let mut prefix = [0; elf::PREFIX_SIZE];
+    let prefix_size = file.size().min(elf::PREFIX_SIZE as u64) as usize;
+    let prefix = &mut prefix[..prefix_size];
+    file.read_exact_at(prefix, 0)?;
+    let program = Elf::parse(prefix, file.size(), SEGMENT_RANGE)?;
     for segment in program.segments() {
-        let page_range = segment.page_range();
-        assert!(
-            SEGMENT_RANGE.start <= page_range.start && page_range.end <= SEGMENT_RANGE.end,
-            "segment outside user::SEGMENT_RANGE"
-        );
-        let mut data = segment.data();
-        let mut offset = segment.address() % PAGE_SIZE;
-        for vaddr in page_range.step_by(PAGE_SIZE) {
+        let data = segment.data_range();
+        for vaddr in segment.page_range().step_by(PAGE_SIZE) {
             let page = space.map_user(pages, vaddr, segment.permissions())?;
-            let (chunk, rest) = data.split_at(data.len().min(PAGE_SIZE - offset));
-            // SAFETY: `page` is a fresh page, and `offset + chunk.len()` is at most its size.
-            unsafe {
-                ptr::copy_nonoverlapping(chunk.as_ptr(), page.as_ptr().add(offset), chunk.len());
+            let start = data.start.max(vaddr);
+            let end = data.end.min(vaddr + PAGE_SIZE);
+            if start < end {
+                // SAFETY: `page` is a whole page that `alloc` zeroed, no reference to it exists,
+                // and `vaddr <= start < end <= vaddr + PAGE_SIZE`.
+                let bytes = unsafe {
+                    slice::from_raw_parts_mut(page.as_ptr().add(start - vaddr), end - start)
+                };
+                file.read_exact_at(bytes, (segment.offset() + start - data.start) as u64)?;
             }
-            data = rest;
-            offset = 0;
         }
     }
     let stack = space.map_user(pages, STACK_BOTTOM, Permissions::ReadWrite)?;
@@ -61,6 +109,10 @@ pub fn load(
     let text_address = STACK_BOTTOM + text_offset;
     // The stack pointer stays 16-byte aligned.
     let stack_pointer = text_address - text_address % 16;
+    // The program was written through its pages' physical addresses: instruction fetch is not
+    // guaranteed to see those stores, and a page may have held another program's code.
+    // SAFETY: `fence.i` only orders this hart's instruction fetches after its stores.
+    unsafe { asm!("fence.i", options(nostack)) };
     Ok(TrapFrame::at_entry(
         program.entry(),
         stack_pointer,

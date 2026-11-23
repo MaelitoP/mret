@@ -180,10 +180,10 @@ pub struct AddressSpace {
 }
 
 // SAFETY: once `KernelSpace::new` has returned, a space only writes its own root and the
-// tables under `USER_ROOT_INDEX`: `map` asserts that for user mappings, and `process` asserts
-// that a new root starts with that entry empty, so those tables belong to one space. The
-// shared kernel tables are never written again, and their leaves have A and D set, so the
-// hart does not write them either. `free` only checks the `satp` of the hart it runs on: a
+// tables under `USER_ROOT_INDEX`: `map` asserts that for user mappings, and `empty_sibling`
+// starts every new root with that entry empty, so those tables belong to one space. The shared
+// kernel tables are never written again, and their leaves have A and D set, so the hart does
+// not write them either. `free` only checks the `satp` of the hart it runs on: a
 // second hart needs a record of where a space is active, or a shootdown, first.
 unsafe impl Send for AddressSpace {}
 
@@ -202,9 +202,18 @@ impl AddressSpace {
             !user_entry.is_valid(),
             "the kernel's address space maps user pages"
         );
-        let root = pages.alloc().ok_or(OutOfMemory)?.cast();
+        kernel.0.empty_sibling(pages)
+    }
+
+    /// Builds an address space with the kernel mappings of this one and no user page: a new
+    /// root that shares every table of this one outside the user range.
+    pub fn empty_sibling(&self, pages: &mut page::Allocator) -> Result<Self, OutOfMemory> {
+        let root: NonNull<Entry> = pages.alloc().ok_or(OutOfMemory)?.cast();
         // SAFETY: both roots are whole pages, and `root` is a new page.
-        unsafe { root.copy_from_nonoverlapping(kernel_root, ENTRIES_PER_TABLE) };
+        unsafe {
+            root.copy_from_nonoverlapping(self.root, ENTRIES_PER_TABLE);
+            root.add(USER_ROOT_INDEX).write(Entry(0));
+        }
         Ok(Self { root })
     }
 
@@ -225,13 +234,12 @@ impl AddressSpace {
         let user_entry = unsafe { self.root.add(USER_ROOT_INDEX).read() };
         if user_entry.is_valid() {
             assert!(user_entry.is_table(), "leaf in a root table");
-            // SAFETY: `process` starts a root with this entry empty, so `map` allocated the table
+            // SAFETY: a root starts with this entry empty, so `map` allocated the table
             // for this space alone, and no translation through it is live on this hart, the only
             // one: see the assertion above.
             unsafe { free_table(pages, user_entry.child(), LEVELS - 2) };
         }
-        // SAFETY: `process` took the root from `pages`, `satp` does not hold it, and `self` is
-        // consumed.
+        // SAFETY: the root came from `pages`, `satp` does not hold it, and `self` is consumed.
         unsafe { pages.free(self.root.cast()) };
     }
 

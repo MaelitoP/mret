@@ -15,26 +15,24 @@ The kernel prints:
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000: RAM 0x80000000..0x88000000 (128 MiB), timebase 10000000 Hz
     uart at 0x10000000, plic at 0xc000000, test device at 0x100000
-    allocated pages at 0x80037000 and 0x80038000
-    freed 0x80037000, next allocation reuses 0x80037000
+    allocated pages at 0x80038000 and 0x80039000
+    freed 0x80038000, next allocation reuses 0x80038000
     paging on (Sv39, identity-mapped)
-    user program: entry 0x400001fc, stack top 0x7ffff000
-    refused a truncated ELF: a header or a segment is outside the file
-    refused an ELF larger than its allowed addresses: segment outside the allowed addresses
-    created process 0: satp 0x800000000008007f
-    created process 1: satp 0x8000000000080088
-    boxed 42 at 0x80092000
-    freed the box, next box reuses 0x80092000
-    vector of 100 squares at 0x80098000, sum 328350
+    boxed 42 at 0x80080000
+    freed the box, next box reuses 0x80080000
+    vector of 100 squares at 0x80086000, sum 328350
     a request above one page fails
     virtio block device at 0x10008000: interrupt source 8, 256 sectors
-    filesystem: 2 files
+    filesystem: 4 files
     file hello.txt
     file user
+    file second
+    file truncated
     hello.txt: 20 bytes: hello from the disk
-    user: identical to the embedded user program
     missing: file not found
     refused sector 256: sector 256 is outside the disk
+    created process 0 from the file user: satp 0x800000000008008a
+    created process 1 from the file user: satp 0x8000000000080094
     hello from process 0
     hello from process 1
     hello from process 0
@@ -43,16 +41,30 @@ The kernel prints:
     process 0: system call 1 failed: bad address
     process 0: system call 1 failed: bad address
     process 0: system call 0 failed: unknown system call
+    process 0: system call 4 failed: file not found
+    process 0: system call 4 failed: file not found
+    process 0: system call 4 failed: not an executable
+    process 0: system call 4 failed: not an executable
+    process 0: system call 4 failed: bad address
+    process 0 replaced its program and returned every page of the old one
+    hello from the second program
     process 0 exited with status 0
     process 0 returned every page it took
     process 1: system call 1 failed: bad address
     process 1: system call 1 failed: bad address
     process 1: system call 1 failed: bad address
     process 1: system call 0 failed: unknown system call
+    process 1: system call 4 failed: file not found
+    process 1: system call 4 failed: file not found
+    process 1: system call 4 failed: not an executable
+    process 1: system call 4 failed: not an executable
+    process 1: system call 4 failed: bad address
+    process 1 replaced its program and returned every page of the old one
+    hello from the second program
     process 1 exited with status 0
     no process left
 
-The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. The user program is a separate executable (the user crate), built with the kernel and embedded in its image as an ELF file. The kernel checks the file before it maps anything, and shows two files it refuses: one cut short, and one with a segment above the addresses it is allowed. QEMU runs with a small disk image, which the build writes, attached as a VirtIO block device: the kernel finds it in the device tree and reads it sector by sector through the device's queue and its interrupt. The image holds a small read-only filesystem with two files, a text and the user program. The kernel mounts it, lists the files, reads both by name, checks that the program on the disk is the one it embeds, reports a name that is not there, and refuses to read a sector past the end of the disk. The programs do not run from the disk yet. After that come two processes that run the program, each in its own address space, and ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist: the kernel refuses all four and says so, and the process checks that it got the errors before it exits. When a process other than the last exits, the kernel frees its pages and page tables and checks that the allocator got back as many pages as the process took. When the last process exits, the kernel powers QEMU off.
+The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. QEMU runs with a small disk image, which the build writes, attached as a VirtIO block device: the kernel finds it in the device tree and reads it sector by sector through the device's queue and its interrupt. The image holds a small read-only filesystem with four files: a text, two programs and a copy of the first program cut short. The kernel mounts it, lists the files, reads the text by name, reports a name that is not there, and refuses to read a sector past the end of the disk. The programs are separate executables (the user crate), built with the kernel and written to the disk as ELF files: the kernel image holds none of them. After that come two processes, each in its own address space, that run the first program, which the kernel loads from the disk and checks before it maps anything. They ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist, and asks the kernel to replace its program with a file that does not exist, with a name longer than any file's, with the text, with the program cut short, and with a name it cannot read: the kernel refuses all nine and says so, and the process checks that it got the errors. Then it asks for the second program, and the kernel loads that file into a new address space, switches the process to it and frees the old one: the line the second program prints comes from code that was only ever on the disk. When a process other than the last exits, the kernel frees its pages and page tables and checks that the allocator got back as many pages as the process took. When the last process exits, the kernel powers QEMU off. Without a disk, or with a disk that holds no filesystem, the kernel has no program to run: it says so and powers off.
 
 To stop QEMU before that, press Ctrl-A, then X.
 

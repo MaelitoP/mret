@@ -122,15 +122,14 @@ impl TrapFrame {
 /// `trap::init` must have run and `sstatus.SIE` must be clear: a trap taken in S-mode before
 /// the `sret` would overwrite `sepc` and `sstatus.SPP`, and leave `sscratch` pointing at the
 /// trap stack. `frame` must hold the state of user code whose pages are mapped in the active
-/// address space.
+/// address space, and a `fence.i` must have run on this hart after the last store to that code
+/// (`user::load` ends with one).
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter_user(frame: &TrapFrame) -> ! {
     naked_asm!(
         "csrw sscratch, sp",
         "li t0, {spp}",
         "csrc sstatus, t0",
-        // Instruction fetch is not guaranteed to see the stores that wrote the user code.
-        "fence.i",
         "mv sp, a0",
         "tail trap_return",
         spp = const SSTATUS_SPP,
@@ -189,8 +188,8 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
                 scheduler::SCHEDULER.lock().current().satp(),
                 "ecall outside the current process's address space"
             );
-            // ecall has no compressed encoding. Advanced before the dispatch: yield and exit
-            // replace the frame.
+            // ecall has no compressed encoding. Advanced before the dispatch: yield, exit and
+            // exec replace the frame.
             frame.sepc += 4;
             syscall::handle(frame);
         }

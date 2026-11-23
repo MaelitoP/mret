@@ -28,13 +28,13 @@ use core::arch::asm;
 use core::ops::Range;
 use core::panic::PanicInfo;
 use device_tree::{DeviceTree, MmioDevice};
-use elf::Elf;
 use filesystem::Filesystem;
+use paging::KernelSpace;
+use process::Process;
 use uart::println;
 
 const MIB: usize = 1 << 20;
-// Not a multiple of the sector size: most of the reads start and end inside a sector.
-const COMPARISON_CHUNK_SIZE: usize = 1000;
+const FIRST_PROGRAM: &str = "user";
 // One process per entry, which writes it.
 const PROCESS_TEXTS: [&str; 2] = ["hello from process 0\n", "hello from process 1\n"];
 
@@ -119,36 +119,29 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     *pages = unsafe { page::Allocator::new(ram.end, platform.device_tree.clone()) };
     demonstrate_pages(&mut pages);
     let kernel_space =
-        paging::KernelSpace::new(&mut pages, &platform).expect("free RAM holds the page tables");
+        KernelSpace::new(&mut pages, &platform).expect("free RAM holds the page tables");
     // SAFETY: `kernel_space` identity-maps the kernel image, all of RAM except the guard page
     // under the kernel stack, and the UART, PLIC and test device blocks and the block device's slot,
     // which is everything the kernel touches.
     unsafe { kernel_space.activate() };
-    let program = Elf::parse(user::PROGRAM, user::SEGMENT_RANGE)
-        .unwrap_or_else(|error| panic!("user program: {error}"));
-    let processes = PROCESS_TEXTS.map(|text| {
-        process::Process::new(&kernel_space, &mut pages, &program, text.as_bytes())
-            .expect("free RAM holds the process")
-    });
-    // The scheduler's table grows on the heap, which locks `page::ALLOCATOR` to refill, and
-    // `scheduler::run` never returns: a guard still alive there would keep the lock held forever.
+    // The heap and `virtio_block::init` lock `page::ALLOCATOR` themselves.
     drop(pages);
     println!("paging on (Sv39, identity-mapped)");
-    println!(
-        "user program: entry {:#x}, stack top {:#x}",
-        program.entry(),
-        user::STACK_TOP
-    );
-    demonstrate_refused_elf();
-    for (index, process) in processes.into_iter().enumerate() {
-        println!("created process {index}: satp {:#x}", process.satp());
-        // SAFETY: `process` was built from `kernel_space`, which is active.
-        unsafe { scheduler::SCHEDULER.lock().add(process) };
-    }
     demonstrate_heap();
     // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
     unsafe { plic::init(platform.plic.start) };
-    demonstrate_block_device(platform.block_device.as_ref());
+    let filesystem = mount_disk(platform.block_device.as_ref());
+    *filesystem::FILESYSTEM.lock() = filesystem;
+    let created = match filesystem {
+        Some(filesystem) => create_processes(&kernel_space, &filesystem)
+            .inspect_err(|error| println!("{FIRST_PROGRAM}: {error}"))
+            .is_ok(),
+        None => false,
+    };
+    if !created {
+        println!("no program to run");
+        test_device::power_off(test_device::ExitCode::Success);
+    }
     timer::init(platform.timebase_frequency);
     // SAFETY: `trap::init` ran and `sstatus.SIE` was never set.
     unsafe { scheduler::run() }
@@ -173,21 +166,30 @@ fn demonstrate_pages(pages: &mut page::Allocator) {
     }
 }
 
-fn demonstrate_refused_elf() {
-    // The headers without the segments they describe: the first one starts on the file's second
-    // page.
-    let truncated = user::PROGRAM
-        .get(..page::PAGE_SIZE)
-        .expect("the user program is longer than a page");
-    let Err(error) = Elf::parse(truncated, user::SEGMENT_RANGE) else {
-        panic!("a truncated ELF was accepted");
-    };
-    println!("refused a truncated ELF: {error}");
-    let first_page = user::SEGMENT_RANGE.start..user::SEGMENT_RANGE.start + page::PAGE_SIZE;
-    let Err(error) = Elf::parse(user::PROGRAM, first_page) else {
-        panic!("an ELF larger than its allowed addresses was accepted");
-    };
-    println!("refused an ELF larger than its allowed addresses: {error}");
+/// Creates one process per entry of `PROCESS_TEXTS` from the file `FIRST_PROGRAM` and hands them
+/// to the scheduler.
+fn create_processes(
+    kernel_space: &KernelSpace,
+    filesystem: &Filesystem,
+) -> Result<(), user::Error> {
+    let program = filesystem.find(FIRST_PROGRAM.as_bytes())?;
+    for (index, text) in PROCESS_TEXTS.iter().enumerate() {
+        // The guard is dropped here: the scheduler's table grows on the heap, which locks
+        // `page::ALLOCATOR` to refill.
+        let process = Process::new(
+            kernel_space,
+            &mut page::ALLOCATOR.lock(),
+            &program,
+            text.as_bytes(),
+        )?;
+        println!(
+            "created process {index} from the file {FIRST_PROGRAM}: satp {:#x}",
+            process.satp()
+        );
+        // SAFETY: `process` was built from `kernel_space`, which is active.
+        unsafe { scheduler::SCHEDULER.lock().add(process) };
+    }
+    Ok(())
 }
 
 fn demonstrate_heap() {
@@ -217,10 +219,12 @@ fn demonstrate_heap() {
     println!("a request above one page fails");
 }
 
-fn demonstrate_block_device(device: Option<&MmioDevice>) {
+/// Sets up the block device and mounts the filesystem it holds, demonstrating both. Returns the
+/// filesystem, when there is a device and it holds one.
+fn mount_disk(device: Option<&MmioDevice>) -> Option<Filesystem> {
     let Some(device) = device else {
         println!("no virtio block device");
-        return;
+        return None;
     };
     let base = device.reg.start;
     // SAFETY: `probe` found a VirtIO block device in this slot, the kernel's address space maps
@@ -229,26 +233,31 @@ fn demonstrate_block_device(device: Option<&MmioDevice>) {
         Ok(sector_count) => sector_count,
         Err(error) => {
             println!("virtio block device at {base:#x}: {error}");
-            return;
+            return None;
         }
     };
     println!(
         "virtio block device at {base:#x}: interrupt source {}, {sector_count} sectors",
         device.interrupt
     );
-    match Filesystem::mount(sector_count) {
+    let filesystem = match Filesystem::mount(sector_count) {
         Ok(filesystem) => {
             if let Err(error) = demonstrate_filesystem(&filesystem) {
                 println!("filesystem: {error}");
             }
+            Some(filesystem)
         }
-        Err(error) => println!("no filesystem: {error}"),
-    }
+        Err(error) => {
+            println!("no filesystem: {error}");
+            None
+        }
+    };
     let mut sector = [0; virtio_block::SECTOR_SIZE];
     let Err(error) = virtio_block::read_sector(sector_count, &mut sector) else {
         panic!("a sector past the end of the disk was read");
     };
     println!("refused sector {sector_count}: {error}");
+    filesystem
 }
 
 fn demonstrate_filesystem(filesystem: &Filesystem) -> Result<(), filesystem::Error> {
@@ -269,36 +278,12 @@ fn demonstrate_filesystem(filesystem: &Filesystem) -> Result<(), filesystem::Err
         text.trim_ascii_end().escape_ascii()
     );
 
-    let verdict = if file_holds(&filesystem.find(b"user")?, user::PROGRAM)? {
-        "identical to"
-    } else {
-        "differs from"
-    };
-    println!("user: {verdict} the embedded user program");
-
     match filesystem.find(b"missing") {
         Ok(_) => println!("missing: found"),
         Err(error @ filesystem::Error::NotFound) => println!("missing: {error}"),
         Err(error) => return Err(error),
     }
     Ok(())
-}
-
-fn file_holds(file: &filesystem::File, expected: &[u8]) -> Result<bool, filesystem::Error> {
-    if file.size() != expected.len() as u64 {
-        return Ok(false);
-    }
-    let mut buffer = [0; COMPARISON_CHUNK_SIZE];
-    let mut offset = 0;
-    for expected_chunk in expected.chunks(COMPARISON_CHUNK_SIZE) {
-        let read = &mut buffer[..expected_chunk.len()];
-        file.read_exact_at(read, offset)?;
-        if read != expected_chunk {
-            return Ok(false);
-        }
-        offset += expected_chunk.len() as u64;
-    }
-    Ok(true)
 }
 
 #[panic_handler]

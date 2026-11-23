@@ -7,6 +7,8 @@ use mretfs::{Entry, Name, SECTOR_SIZE, Superblock};
 
 const DISK_SECTOR_COUNT: usize = 256;
 const HELLO: &[u8] = b"hello from the disk\n";
+// The segments of `user` start on its file's second page.
+const TRUNCATED_SIZE: usize = 4096;
 
 fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -14,10 +16,18 @@ fn main() {
     println!("cargo::rustc-link-arg-bins=-T{dir}/linker.ld");
     println!("cargo::rerun-if-changed=abi");
     println!("cargo::rerun-if-changed=user");
-    let user_program = build_user_program();
-    println!("cargo::rustc-env=USER_ELF={}", user_program.display());
-    let user_program = fs::read(user_program).unwrap();
-    write_disk_image(&[("hello.txt", HELLO), ("user", &user_program)]);
+    let programs = build_user_programs();
+    let user = fs::read(programs.join("user")).unwrap();
+    let second = fs::read(programs.join("second")).unwrap();
+    let truncated = user
+        .get(..TRUNCATED_SIZE)
+        .expect("the segments of user start on its file's second page");
+    write_disk_image(&[
+        ("hello.txt", HELLO),
+        ("user", &user),
+        ("second", &second),
+        ("truncated", truncated),
+    ]);
 }
 
 fn write_disk_image(files: &[(&str, &[u8])]) {
@@ -59,7 +69,8 @@ fn disk_image(files: &[(&str, &[u8])]) -> Vec<u8> {
     image
 }
 
-fn build_user_program() -> PathBuf {
+/// Returns the directory that holds the ELF file of each binary of the `user` crate.
+fn build_user_programs() -> PathBuf {
     let target = env::var("TARGET").unwrap();
     let profile = env::var("PROFILE").unwrap();
     // Its own target and build directories: the outer cargo holds the lock of the main ones.
@@ -70,12 +81,12 @@ fn build_user_program() -> PathBuf {
         .arg("--target-dir")
         .arg(&target_dir)
         .env("CARGO_BUILD_BUILD_DIR", &target_dir)
-        // Set by `cargo clippy`: the nested build must produce the program, not lint it.
+        // Set by `cargo clippy`: the nested build must produce the programs, not lint them.
         .env_remove("RUSTC_WORKSPACE_WRAPPER");
     if profile == "release" {
         cargo.arg("--release");
     }
     let status = cargo.status().unwrap();
-    assert!(status.success(), "building the user program failed");
-    target_dir.join(target).join(profile).join("user")
+    assert!(status.success(), "building the user programs failed");
+    target_dir.join(target).join(profile)
 }

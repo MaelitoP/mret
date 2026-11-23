@@ -6,7 +6,17 @@ edition = "2024"
 [dependencies]
 abi = { path = "../abi" }
 
+[lib]
+test = false
+doctest = false
+bench = false
+
 [[bin]]
 name = "user"
+test = false
+bench = false
+
+[[bin]]
+name = "second"
 test = false
 bench = false

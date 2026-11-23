@@ -4,8 +4,9 @@
 Usage: tests/boot.py [--no-disk | --no-filesystem] [cargo run options, such as --release]
 
 With --no-disk, QEMU runs without the disk: the kernel must say so in place of the block device's
-lines, and print everything else. With --no-filesystem, the disk is as large but holds only zeroes:
-the kernel must say so in place of the filesystem's lines.
+lines and of everything after them, since it has no program to run. With --no-filesystem, the disk
+is as large but holds only zeroes: the kernel must say so in place of the filesystem's lines, and
+that it has no program to run in place of the processes' lines.
 """
 
 import difflib
@@ -22,8 +23,10 @@ EXPECTED = ROOT / "tests" / "boot.expected"
 # Read by the runner, tools/qemu.sh.
 DISK_VARIABLE = "MRET_DISK"
 DISK_SIZE = 256 * 512
-NO_DISK_LINE = "no virtio block device\n"
-BLOCK_DEVICE_LINES = r"(?m)^virtio block device at .*\n(?:.*\n)*?refused sector .*\n"
+NO_PROGRAM_LINE = "no program to run\n"
+NO_DISK_LINES = "no virtio block device\n" + NO_PROGRAM_LINE
+LINES_FROM_BLOCK_DEVICE = r"(?ms)^virtio block device at .*"
+LINES_FROM_PROCESSES = r"(?ms)^created process .*"
 NO_FILESYSTEM_LINE = "no filesystem: bad magic\n"
 FILESYSTEM_LINES = r"(?m)^filesystem: .*\n(?:.*\n)*?missing: .*\n"
 
@@ -35,10 +38,11 @@ def main():
         return fail("--no-disk and --no-filesystem exclude each other", "")
     if "--no-disk" in arguments:
         arguments.remove("--no-disk")
-        return boot(arguments, "none", replace(expected, BLOCK_DEVICE_LINES, NO_DISK_LINE))
+        return boot(arguments, "none", replace(expected, LINES_FROM_BLOCK_DEVICE, NO_DISK_LINES))
     if "--no-filesystem" in arguments:
         arguments.remove("--no-filesystem")
         expected = replace(expected, FILESYSTEM_LINES, NO_FILESYSTEM_LINE)
+        expected = replace(expected, LINES_FROM_PROCESSES, NO_PROGRAM_LINE)
         with tempfile.NamedTemporaryFile() as disk:
             disk.write(bytes(DISK_SIZE))
             disk.flush()
@@ -60,9 +64,10 @@ def boot(arguments, disk, expected):
         environment[DISK_VARIABLE] = disk
     command = ["cargo", "run", "--features", "boot-test", *arguments]
     # -icount ties guest time to executed instructions, so the processes exit before the first
-    # timer tick on any host, however slow.
+    # timer tick whatever the host's speed, but for the waits on the disk: see "Boot test" in
+    # ARCHITECTURE.md.
     # -m is not QEMU's default 128M, so the kernel must read the RAM size from the device tree.
-    command += ["--", "-icount", "shift=10", "-m", "256M"]
+    command += ["--", "-icount", "shift=7", "-m", "256M"]
     process = subprocess.Popen(
         command,
         cwd=ROOT,

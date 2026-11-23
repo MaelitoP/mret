@@ -1,11 +1,14 @@
 use abi::Error;
+use mretfs::NAME_SIZE;
 
+use crate::filesystem::{self, FILESYSTEM};
 use crate::page;
 use crate::paging::BadAddress;
 use crate::scheduler::SCHEDULER;
 use crate::test_device::{self, ExitCode};
 use crate::trap::TrapFrame;
 use crate::uart::{self, println};
+use crate::user;
 
 const WRITE_BUFFER_SIZE: usize = 256;
 
@@ -15,8 +18,32 @@ impl From<BadAddress> for Error {
     }
 }
 
+impl From<filesystem::Error> for Error {
+    fn from(error: filesystem::Error) -> Self {
+        match error {
+            filesystem::Error::NotFound => Self::NotFound,
+            filesystem::Error::Format(_)
+            | filesystem::Error::TableOutsideDisk
+            | filesystem::Error::FileOutsideDisk
+            | filesystem::Error::ReadPastEnd
+            | filesystem::Error::Io(_) => Self::Io,
+        }
+    }
+}
+
+impl From<user::Error> for Error {
+    fn from(error: user::Error) -> Self {
+        match error {
+            user::Error::File(error) => error.into(),
+            user::Error::Format(_) => Self::NotExecutable,
+            user::Error::OutOfMemory => Self::OutOfMemory,
+        }
+    }
+}
+
 /// Runs the system call whose number is in `a7`, with its arguments from `a0`, and puts its
-/// result in `a0`. `yield` and `exit` replace `frame` with the state of the next process.
+/// result in `a0`. `yield` and `exit` replace `frame` with the state of the next process, and an
+/// `exec` that succeeds with the first state of the new program.
 pub fn handle(frame: &mut TrapFrame) {
     match frame.a7() {
         abi::WRITE => {
@@ -28,6 +55,11 @@ pub fn handle(frame: &mut TrapFrame) {
             SCHEDULER.lock().switch(frame);
         }
         abi::EXIT => exit(frame),
+        abi::EXEC => {
+            if let Err(error) = exec(frame) {
+                return_result(frame, Err(error));
+            }
+        }
         _ => return_result(frame, Err(Error::UnknownSystemCall)),
     }
 }
@@ -70,10 +102,45 @@ fn exit(frame: &mut TrapFrame) {
     };
     drop(scheduler);
     let returned = exited.free(&mut page::ALLOCATOR.lock());
-    let verdict = if returned {
+    println!("process {index} {} every page it took", verdict(returned));
+}
+
+/// Replaces the program of the current process with the one in the file whose name is the `a1`
+/// bytes at user address `a0`, and frees the memory of the old one. `frame` becomes the state the
+/// new program starts from, with an empty text.
+///
+/// # Errors
+///
+/// `BadAddress` if the name is not readable, `NotFound` if no file has it (a name longer than
+/// `NAME_SIZE` is not read), and what the load fails with. The process and `frame` are then
+/// unchanged, and every page the new program took was freed.
+fn exec(frame: &mut TrapFrame) -> Result<(), Error> {
+    let mut buffer = [0; NAME_SIZE];
+    let name = buffer.get_mut(..frame.a1()).ok_or(Error::NotFound)?;
+    SCHEDULER.lock().current().read_user(frame.a0(), name)?;
+    let filesystem = FILESYSTEM.lock().ok_or(Error::NotFound)?;
+    let file = filesystem.find(name)?;
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.current_index();
+    let replacement = scheduler
+        .current()
+        .replacement(&mut page::ALLOCATOR.lock(), &file)?;
+    // SAFETY: `replacement` built it from the current process, which `add` or an earlier
+    // `replace_current` vouches for.
+    let replaced = unsafe { scheduler.replace_current(replacement, frame) };
+    drop(scheduler);
+    let returned = replaced.free(&mut page::ALLOCATOR.lock());
+    println!(
+        "process {index} replaced its program and {} every page of the old one",
+        verdict(returned)
+    );
+    Ok(())
+}
+
+fn verdict(returned: bool) -> &'static str {
+    if returned {
         "returned"
     } else {
         "did not return"
-    };
-    println!("process {index} {verdict} every page it took");
+    }
 }

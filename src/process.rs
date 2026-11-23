@@ -1,6 +1,6 @@
-use crate::elf::Elf;
+use crate::filesystem::File;
 use crate::page;
-use crate::paging::{AddressSpace, BadAddress, KernelSpace, OutOfMemory};
+use crate::paging::{AddressSpace, BadAddress, KernelSpace};
 use crate::trap::TrapFrame;
 use crate::user;
 
@@ -12,23 +12,55 @@ pub struct Process {
 }
 
 impl Process {
-    /// Builds an address space that shares the mappings of `kernel` and loads `program` into it
-    /// with `text`, which the program writes (see `user::load`). When it fails, every page it took
-    /// is back in `pages`.
+    /// Builds an address space that shares the mappings of `kernel` and loads the program in
+    /// `file` into it with `text`, which the program receives (see `user::load`). When it fails,
+    /// every page it took is back in `pages`.
+    ///
+    /// # Errors
+    ///
+    /// As for `user::load`.
     ///
     /// # Panics
     ///
-    /// If `kernel` maps anything in the user range, if a segment of `program` is outside
-    /// `user::SEGMENT_RANGE`, or if `text` is larger than half a page.
+    /// If `kernel` maps anything in the user range, or if `text` is larger than half a page.
     pub fn new(
         kernel: &KernelSpace,
         pages: &mut page::Allocator,
-        program: &Elf,
+        file: &File,
         text: &[u8],
-    ) -> Result<Self, OutOfMemory> {
+    ) -> Result<Self, user::Error> {
         let free_before = pages.free_count();
-        let mut address_space = AddressSpace::process(kernel, pages)?;
-        match user::load(&mut address_space, pages, program, text) {
+        let address_space = AddressSpace::process(kernel, pages)?;
+        Self::load(address_space, free_before, pages, file, text)
+    }
+
+    /// Builds the process that takes this one's place when it runs the program in `file`, with an
+    /// empty text: a new address space with the same kernel mappings, as `new` builds from the
+    /// kernel's. This process is not changed, and when it fails, every page it took is back in
+    /// `pages`.
+    ///
+    /// # Errors
+    ///
+    /// As for `user::load`.
+    pub fn replacement(
+        &self,
+        pages: &mut page::Allocator,
+        file: &File,
+    ) -> Result<Self, user::Error> {
+        let free_before = pages.free_count();
+        let address_space = self.address_space.empty_sibling(pages)?;
+        Self::load(address_space, free_before, pages, file, &[])
+    }
+
+    /// `free_before` is the count of free pages before `address_space` took its root.
+    fn load(
+        mut address_space: AddressSpace,
+        free_before: usize,
+        pages: &mut page::Allocator,
+        file: &File,
+        text: &[u8],
+    ) -> Result<Self, user::Error> {
+        match user::load(&mut address_space, pages, file, text) {
             Ok(frame) => Ok(Self {
                 address_space,
                 frame,
@@ -36,13 +68,14 @@ impl Process {
             }),
             Err(error) => {
                 address_space.free(pages);
+                assert_eq!(pages.free_count(), free_before, "a failed load kept pages");
                 Err(error)
             }
         }
     }
 
     /// Returns the process's pages and page tables to `pages`, and whether `pages` got back as
-    /// many pages as `new` took.
+    /// many pages as `new` or `replacement` took.
     ///
     /// # Panics
     ///
@@ -78,8 +111,9 @@ impl Process {
     ///
     /// # Safety
     ///
-    /// The process must have been built from the kernel's address space (`KernelSpace::new`),
-    /// which must be the one the kernel was running in when it entered the first process.
+    /// The process must have been built by `new` from the kernel's address space
+    /// (`KernelSpace::new`), which must be the one the kernel was running in when it entered the
+    /// first process, or by `replacement` from a process that meets this requirement.
     pub unsafe fn resume(&self) -> TrapFrame {
         // SAFETY: the caller guarantees that this space holds every mapping of the kernel's at
         // the same addresses. Nothing maps into it afterwards, and `free` refuses the space `satp`
