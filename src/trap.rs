@@ -2,6 +2,7 @@ use core::arch::{asm, global_asm, naked_asm};
 use core::mem::offset_of;
 use core::ptr;
 
+use crate::hart;
 use crate::page;
 use crate::paging::Access;
 use crate::plic;
@@ -24,6 +25,22 @@ const SSTATUS_SPP: usize = 1 << 8;
 // The stack pointer stays 16-byte aligned.
 const FRAME_SIZE: usize = size_of::<TrapFrame>().next_multiple_of(16);
 const SEPC_OFFSET: usize = offset_of!(TrapFrame, sepc);
+const HART_SLOT_SIZE: usize = size_of::<HartSlot>();
+const KERNEL_SSCRATCH_OFFSET: usize = offset_of!(HartSlot, kernel_sscratch);
+const HART_ID_OFFSET: usize = offset_of!(HartSlot, hart_id);
+
+// The stack pointer stays 16-byte aligned under a slot.
+const _: () = assert!(HART_SLOT_SIZE.is_multiple_of(16));
+
+/// What sits above the frame wherever a trap starts: at the top of a hart's trap stack, and on
+/// its kernel stack once `enter_user` has copied it there.
+#[repr(C)]
+struct HartSlot {
+    /// What `sscratch` holds while the hart runs kernel code: the address of the slot at the top
+    /// of its trap stack.
+    kernel_sscratch: usize,
+    hart_id: usize,
+}
 const SP: usize = 2;
 const A0: usize = 10;
 const A1: usize = 11;
@@ -55,7 +72,8 @@ global_asm!(
     "csrrw sp, sscratch, sp",
     "addi sp, sp, -{frame_size}",
     for_each_register!(r"sd x\n, (\n-1)*8(sp)"),
-    "la t1, _trap_stack_top",
+    "ld t1, {frame_size}+{kernel_sscratch}(sp)",
+    "ld tp, {frame_size}+{hart_id}(sp)",
     "csrrw t0, sscratch, t1",
     "sd t0, 8(sp)",
     "csrr t0, sepc",
@@ -75,6 +93,8 @@ global_asm!(
     "sret",
     frame_size = const FRAME_SIZE,
     sepc = const SEPC_OFFSET,
+    kernel_sscratch = const KERNEL_SSCRATCH_OFFSET,
+    hart_id = const HART_ID_OFFSET,
     spp = const SSTATUS_SPP,
     handler = sym trap_handler,
 );
@@ -132,25 +152,42 @@ impl TrapFrame {
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter_user(frame: &TrapFrame) -> ! {
     naked_asm!(
+        "addi sp, sp, -{hart_slot_size}",
+        "csrr t0, sscratch",
+        "sd t0, {kernel_sscratch}(sp)",
+        "sd tp, {hart_id}(sp)",
         "csrw sscratch, sp",
         "li t0, {spp}",
         "csrc sstatus, t0",
         "mv sp, a0",
         "tail trap_return",
+        hart_slot_size = const HART_SLOT_SIZE,
+        kernel_sscratch = const KERNEL_SSCRATCH_OFFSET,
+        hart_id = const HART_ID_OFFSET,
         spp = const SSTATUS_SPP,
     )
 }
 
+/// Points this hart's `stvec` at `trap_entry` and its `sscratch` at the top of its trap stack.
+/// Each hart calls it once, before it can take a trap.
 pub fn init() {
-    // SAFETY: runs in S-mode before any trap; `_trap_stack_top` is the top of a stack nothing
-    // else uses.
+    let hart_id = hart::id();
+    let slot = ptr::with_exposed_provenance_mut::<HartSlot>(
+        hart::trap_stack_top(hart_id) - HART_SLOT_SIZE,
+    );
+    // SAFETY: the slot is the top of this hart's trap stack, which nothing else uses, and the
+    // hart runs in S-mode and has taken no trap yet.
     unsafe {
+        slot.write(HartSlot {
+            kernel_sscratch: slot.addr(),
+            hart_id,
+        });
         asm!(
-            "la {0}, _trap_stack_top",
-            "csrw sscratch, {0}",
-            "la {0}, trap_entry",
-            "csrw stvec, {0}",
-            out(reg) _,
+            "csrw sscratch, {slot}",
+            "la {entry}, trap_entry",
+            "csrw stvec, {entry}",
+            slot = in(reg) slot.addr(),
+            entry = out(reg) _,
         )
     };
 }
@@ -168,6 +205,10 @@ macro_rules! csr_read {
 }
 
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
+    assert!(
+        hart::id() < hart::MAX_HARTS,
+        "tp does not hold a hart id in the trap handler"
+    );
     let scause = csr_read!("scause");
     let stval = csr_read!("stval");
 

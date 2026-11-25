@@ -5,7 +5,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{self, Ordering};
 
 use crate::device_tree::MmioDevice;
-use crate::lock::InterruptLock;
+use crate::lock::SpinLock;
 use crate::page::{self, PAGE_SIZE};
 use crate::plic;
 use crate::trap;
@@ -208,7 +208,7 @@ impl Device {
 // hart.
 unsafe impl Send for Device {}
 
-static DEVICE: InterruptLock<Option<Device>> = InterruptLock::new(None);
+static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
 
 /// # Safety
 ///
@@ -372,7 +372,7 @@ pub fn interrupt_source() -> Option<plic::Source> {
 /// Reads one sector into `buffer`, and returns once the device has answered: there is no timeout.
 ///
 /// It waits with `trap::wait_for_interrupt`, so it must be called with `sstatus.SIE`
-/// clear, without holding an `InterruptLock` that an interrupt handler takes, and not from
+/// clear, without holding a `SpinLock` that an interrupt handler takes, and not from
 /// `handle_interrupt`.
 pub fn read_sector(sector: u64, buffer: &mut [u8; SECTOR_SIZE]) -> Result<(), Error> {
     DEVICE

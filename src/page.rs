@@ -2,7 +2,7 @@ use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::slice;
 
-use crate::lock::InterruptLock;
+use crate::lock::SpinLock;
 
 pub const PAGE_SIZE: usize = 4096;
 
@@ -26,7 +26,7 @@ pub struct Allocator {
 unsafe impl Send for Allocator {}
 
 /// Holds no page until `kmain` replaces it with `Allocator::new`.
-pub static ALLOCATOR: InterruptLock<Allocator> = InterruptLock::new(Allocator::empty());
+pub static ALLOCATOR: SpinLock<Allocator> = SpinLock::new(Allocator::empty());
 
 impl Allocator {
     const fn empty() -> Self {

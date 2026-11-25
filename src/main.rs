@@ -7,6 +7,7 @@ mod boot;
 mod device_tree;
 mod elf;
 mod filesystem;
+mod hart;
 mod heap;
 mod lock;
 mod page;
@@ -48,8 +49,11 @@ unsafe extern "C" {
 struct Platform {
     ram: Range<usize>,
     timebase_frequency: usize,
+    hart_count: usize,
     uart: Range<usize>,
     plic: Range<usize>,
+    /// `None` on a machine with another kind of CLINT: the other harts then stay in `_start`.
+    clint: Option<Range<usize>>,
     test_device: Range<usize>,
     block_device: Option<MmioDevice>,
     device_tree: Range<usize>,
@@ -77,24 +81,31 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
         // is off.
         unsafe { virtio_block::is_block_device(slot.start) }
     })?;
+    let clint = match tree.mmio("sifive,clint0") {
+        Ok(clint) => Some(clint),
+        Err(device_tree::Error::Missing(_)) => None,
+        Err(error) => return Err(error),
+    };
     Ok(Platform {
         ram: tree.memory()?,
         timebase_frequency: tree.timebase_frequency()?,
+        hart_count: tree.hart_count()?,
         uart,
         plic: tree.mmio("riscv,plic0")?,
+        clint,
         test_device,
         block_device,
         device_tree: dtb..dtb + tree.size(),
     })
 }
 
-extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
+extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     trap::init();
     // SAFETY: QEMU's reset code passes the address of the device tree it built for this machine,
-    // and only this hart runs.
+    // and the other harts are parked in `_start`.
     let platform =
         unsafe { probe(dtb) }.unwrap_or_else(|error| panic!("device tree at {dtb:#x}: {error}"));
-    println!("mret: kernel running in S-mode on hart {hart_id}");
+    println!("mret: kernel running in S-mode on hart {}", hart::id());
     let ram = &platform.ram;
     println!(
         "device tree at {dtb:#x}: RAM {:#x}..{:#x} ({} MiB), timebase {} Hz",
@@ -112,6 +123,7 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             && (&raw const _free_ram_start).addr() <= ram.end,
         "the kernel image is outside RAM"
     );
+    hart::assert_stacks_reserved();
     let mut pages = page::ALLOCATOR.lock();
     // SAFETY: called once, paging is off, the device tree says RAM ends at `ram.end`, and nothing
     // but the device tree blob uses it above the kernel image. The kernel's address space
@@ -122,12 +134,31 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     let kernel_space =
         KernelSpace::new(&mut pages, &platform).expect("free RAM holds the page tables");
     // SAFETY: `kernel_space` identity-maps the kernel image, all of RAM except the guard page
-    // under the kernel stack, and the UART, PLIC and test device blocks and the block device's slot,
-    // which is everything the kernel touches.
+    // under each hart's kernel stack, and the UART, PLIC, CLINT and test device blocks and the
+    // block device's slot, which is everything the kernel touches.
     unsafe { kernel_space.activate() };
     // The heap and `virtio_block::init` lock `page::ALLOCATOR` themselves.
     drop(pages);
     println!("paging on (Sv39, identity-mapped)");
+    if platform.hart_count > hart::MAX_HARTS {
+        println!(
+            "{} harts, of which only {} have stacks",
+            platform.hart_count,
+            hart::MAX_HARTS
+        );
+    }
+    match &platform.clint {
+        // SAFETY: the device tree describes this machine and numbers its harts `0..hart_count`,
+        // as QEMU virt does, `kernel_space` maps the CLINT and is active, and it lives as long as
+        // `kmain`, which never returns.
+        Some(clint) => unsafe {
+            hart::start_others(platform.hart_count, clint.start, kernel_space.satp())
+        },
+        None if platform.hart_count > 1 => {
+            println!("no sifive,clint0: the other harts stay parked")
+        }
+        None => {}
+    }
     demonstrate_heap();
     // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
     unsafe { plic::init(platform.plic.start) };
@@ -290,7 +321,7 @@ fn panic(info: &PanicInfo) -> ! {
     trap::disable_interrupts();
     // wfi wakes on any interrupt enabled in sie even with SIE clear, and the timer stays pending forever.
     unsafe { asm!("csrw sie, zero") };
-    println!("{info}");
+    uart::print_from_panic(format_args!("{info}\n"));
     if cfg!(feature = "boot-test") {
         test_device::power_off(test_device::ExitCode::Failure);
     }

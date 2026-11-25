@@ -1,47 +1,60 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
+use core::hint;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::hart;
 
 const SSTATUS_SIE: usize = 1 << 1;
+// No hart has this id: `hart::MAX_HARTS` is far below it.
+const UNLOCKED: usize = usize::MAX;
 
-/// A value that code reaches with interrupts masked, one holder at a time. It never waits:
-/// locking it while it is held panics.
-pub struct InterruptLock<T> {
-    held: AtomicBool,
+/// A value that code reaches with interrupts masked, one holder at a time. A hart waits, spinning,
+/// while another hart holds it.
+pub struct SpinLock<T> {
+    /// `UNLOCKED`, or the id of the hart that holds the lock.
+    owner: AtomicUsize,
     value: UnsafeCell<T>,
 }
 
-// SAFETY: `held` lets one guard exist at a time on any number of harts, so sharing the lock only
+// SAFETY: `owner` lets one guard exist at a time on any number of harts, so sharing the lock only
 // ever moves the value between harts.
-unsafe impl<T: Send> Sync for InterruptLock<T> {}
+unsafe impl<T: Send> Sync for SpinLock<T> {}
 
-impl<T> InterruptLock<T> {
+impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            held: AtomicBool::new(false),
+            owner: AtomicUsize::new(UNLOCKED),
             value: UnsafeCell::new(value),
         }
     }
 
-    /// Masks interrupts (`sstatus.SIE`) and gives access to the value until the guard is dropped,
-    /// which restores the previous interrupt state.
+    /// Masks interrupts (`sstatus.SIE`), waits until no other hart holds the lock, and gives
+    /// access to the value until the guard is dropped, which restores the previous interrupt
+    /// state.
     ///
     /// # Panics
     ///
-    /// If the lock is already held. On one hart the holder cannot run again until this call
-    /// returns, so waiting would never end.
+    /// If this hart already holds the lock: the holder cannot run again until this call returns,
+    /// so waiting would never end.
     #[track_caller]
-    pub fn lock(&self) -> InterruptLockGuard<'_, T> {
+    pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let sstatus: usize;
         // SAFETY: clearing `sstatus.SIE` only masks interrupts.
         unsafe { asm!("csrrci {}, sstatus, {sie}", out(reg) sstatus, sie = const SSTATUS_SIE) };
-        assert!(
-            !self.held.swap(true, Ordering::Acquire),
-            "interrupt lock is already held"
-        );
-        InterruptLockGuard {
+        let this_hart = hart::id();
+        while let Err(owner) = self.owner.compare_exchange_weak(
+            UNLOCKED,
+            this_hart,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            assert_ne!(owner, this_hart, "lock is already held by this hart");
+            hint::spin_loop();
+        }
+        SpinLockGuard {
             lock: self,
             interrupts_were_enabled: sstatus & SSTATUS_SIE != 0,
             not_send_or_sync: PhantomData,
@@ -50,34 +63,34 @@ impl<T> InterruptLock<T> {
 }
 
 #[must_use = "dropping the guard releases the lock"]
-pub struct InterruptLockGuard<'a, T> {
-    lock: &'a InterruptLock<T>,
+pub struct SpinLockGuard<'a, T> {
+    lock: &'a SpinLock<T>,
     interrupts_were_enabled: bool,
     // The guard restores the interrupt state of the hart that took it, and a shared guard would
     // share a `T` that may not be `Sync`.
     not_send_or_sync: PhantomData<*mut ()>,
 }
 
-impl<T> Deref for InterruptLockGuard<'_, T> {
+impl<T> Deref for SpinLockGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        // SAFETY: the guard is the only access to the value while `held` is set.
+        // SAFETY: the guard is the only access to the value while `owner` is set.
         unsafe { &*self.lock.value.get() }
     }
 }
 
-impl<T> DerefMut for InterruptLockGuard<'_, T> {
+impl<T> DerefMut for SpinLockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: the guard is the only access to the value while `held` is set.
+        // SAFETY: the guard is the only access to the value while `owner` is set.
         unsafe { &mut *self.lock.value.get() }
     }
 }
 
-impl<T> Drop for InterruptLockGuard<'_, T> {
+impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         // Released before interrupts come back: a handler may take the lock at once.
-        self.lock.held.store(false, Ordering::Release);
+        self.lock.owner.store(UNLOCKED, Ordering::Release);
         if self.interrupts_were_enabled {
             // SAFETY: interrupts were enabled when the lock was taken, so the code that took it
             // can be interrupted.

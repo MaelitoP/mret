@@ -2,7 +2,7 @@ use core::fmt::{self, Write};
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::lock::InterruptLock;
+use crate::lock::SpinLock;
 
 const RBR: usize = 0;
 const THR: usize = 0;
@@ -19,9 +19,13 @@ const INPUT_CAPACITY: usize = 256;
 /// 0 until `init`: there is no console yet, and no device is at address 0.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// The innermost lock with the block driver's: nothing is locked while it is held, and it is
+/// Held for a whole `print`, so that the lines of two harts do not mix. Nothing is locked while
+/// it is held.
+static OUTPUT: SpinLock<Uart> = SpinLock::new(Uart);
+
+/// An innermost lock, as the block driver's is: nothing is locked while it is held, and it is
 /// never held across a wait.
-static INPUT: InterruptLock<Input> = InterruptLock::new(Input::new());
+static INPUT: SpinLock<Input> = SpinLock::new(Input::new());
 
 /// The bytes received and not read yet, oldest first.
 struct Input {
@@ -115,25 +119,35 @@ pub fn read_input(destination: &mut [u8]) -> usize {
     count
 }
 
-fn put_bytes(bytes: &[u8]) {
-    for &byte in bytes {
-        if byte == b'\n' {
-            put(b'\r');
+struct Uart;
+
+impl Uart {
+    fn put_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if byte == b'\n' {
+                put(b'\r');
+            }
+            put(byte);
         }
-        put(byte);
     }
 }
 
-struct Uart;
-
 impl Write for Uart {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        put_bytes(s.as_bytes());
+        self.put_bytes(s.as_bytes());
         Ok(())
     }
 }
 
 pub fn print(args: fmt::Arguments) {
+    if BASE.load(Ordering::Relaxed) != 0 {
+        let _ = OUTPUT.lock().write_fmt(args);
+    }
+}
+
+/// `print` without `OUTPUT`, for the panic handler only: a panic can start while this hart or
+/// another holds the lock, and its message may land inside another hart's line.
+pub fn print_from_panic(args: fmt::Arguments) {
     if BASE.load(Ordering::Relaxed) != 0 {
         let _ = Uart.write_fmt(args);
     }
@@ -142,7 +156,7 @@ pub fn print(args: fmt::Arguments) {
 /// Prints bytes that need not be UTF-8, with the same `\n` to `\r\n` translation as `print`.
 pub fn print_bytes(bytes: &[u8]) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        put_bytes(bytes);
+        OUTPUT.lock().put_bytes(bytes);
     }
 }
 

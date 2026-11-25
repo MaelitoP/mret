@@ -139,23 +139,43 @@ impl<'a> DeviceTree<'a> {
         }
     }
 
+    /// How many nodes have `device_type = "cpu"`: the machine's harts.
+    pub fn hart_count(&self) -> Result<usize, Error> {
+        let mut count = 0;
+        let mut nodes = self.nodes();
+        while let Some(node) = nodes.next_node()? {
+            if node.property("device_type")? == Some(b"cpu\0") {
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Err(Error::Missing("cpu"));
+        }
+        Ok(count)
+    }
+
     /// The first node `matches` accepts, parents before their children.
     fn find(
         &self,
         mut matches: impl FnMut(&Node<'a>) -> Result<bool, Error>,
     ) -> Result<Option<Node<'a>>, Error> {
-        let mut nodes = Nodes {
-            structure: self.structure,
-            strings: self.strings,
-            depth: 0,
-            cells: [Cells::DEFAULT; MAX_DEPTH],
-        };
+        let mut nodes = self.nodes();
         while let Some(node) = nodes.next_node()? {
             if matches(&node)? {
                 return Ok(Some(node));
             }
         }
         Ok(None)
+    }
+
+    /// Every node, parents before their children.
+    fn nodes(&self) -> Nodes<'a> {
+        Nodes {
+            structure: self.structure,
+            strings: self.strings,
+            depth: 0,
+            cells: [Cells::DEFAULT; MAX_DEPTH],
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+use core::arch::asm;
 use core::slice;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,6 +29,10 @@ fn check(passed: bool) {
 /// not, or if that last `exec` returns.
 #[unsafe(no_mangle)]
 extern "C" fn _start(text: *const u8, length: usize) -> ! {
+    // No hart has this id: the kernel, which keeps its hart's id in tp, panics at the next trap
+    // if it takes this value for its own.
+    // SAFETY: nothing in this program reads tp.
+    unsafe { asm!("li tp, -1", options(nomem, nostack)) };
     // SAFETY: the kernel passes the address and the length of the text it copied to this
     // process's stack page, which nothing writes.
     let text = unsafe { slice::from_raw_parts(text, length) };

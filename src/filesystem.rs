@@ -4,11 +4,11 @@ use mretfs::{
     ENTRIES_PER_SECTOR, ENTRY_SIZE, Entry, Name, SUPERBLOCK_SECTOR, Superblock, TABLE_START_SECTOR,
 };
 
-use crate::lock::InterruptLock;
+use crate::lock::SpinLock;
 use crate::virtio_block::{self, SECTOR_SIZE};
 
 /// `None` until `kmain` mounts one. Locked to copy the value out, never across a read.
-pub static FILESYSTEM: InterruptLock<Option<Filesystem>> = InterruptLock::new(None);
+pub static FILESYSTEM: SpinLock<Option<Filesystem>> = SpinLock::new(None);
 
 #[derive(Debug)]
 pub enum Error {

@@ -1,7 +1,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};
 
-use crate::lock::InterruptLock;
+use crate::lock::SpinLock;
 use crate::page::{self, PAGE_SIZE};
 
 struct FreeBlock {
@@ -23,12 +23,12 @@ unsafe impl Send for FreeLists {}
 /// Serves requests of at most one page, in size and in alignment. Larger ones get a null pointer.
 /// Pages taken from `page::ALLOCATOR` are never returned to it.
 struct Heap {
-    free_lists: InterruptLock<FreeLists>,
+    free_lists: SpinLock<FreeLists>,
 }
 
 #[global_allocator]
 static HEAP: Heap = Heap {
-    free_lists: InterruptLock::new(FreeLists {
+    free_lists: SpinLock::new(FreeLists {
         heads: [None; CLASS_COUNT],
     }),
 };

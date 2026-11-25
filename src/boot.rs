@@ -1,5 +1,7 @@
 use core::arch::naked_asm;
 
+use crate::hart;
+
 const MSTATUS_MPP_MASK: usize = 0b11 << 11;
 const MSTATUS_MPP_S: usize = 0b01 << 11;
 
@@ -12,15 +14,19 @@ const MIDELEG_STI: usize = 1 << 5;
 const MIDELEG_SEI: usize = 1 << 9;
 const MCOUNTEREN_TM: usize = 1 << 1;
 const MENVCFG_STCE: usize = 1 << 63;
+const MIE_MSIE: usize = 1 << 3;
+const MIP_MSIP: usize = 1 << 3;
 
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.boot")]
 unsafe extern "C" fn _start() -> ! {
     naked_asm!(
-        "csrr t0, mhartid",
-        "bnez t0, 3f",
-        "la sp, _stack_top",
+        // The kernel keeps the hart's id in tp.
+        "csrr tp, mhartid",
+        "li t0, {max_harts}",
+        "bgeu tp, t0, 6f",
+        "bnez tp, 3f",
         "la t0, _bss_start",
         "la t1, _bss_end",
         "1:",
@@ -29,12 +35,33 @@ unsafe extern "C" fn _start() -> ! {
         "addi t0, t0, 8",
         "j 1b",
         "2:",
+        "la t0, {kmain}",
+        "j 4f",
+        // wfi resumes on an interrupt enabled in mie whatever mstatus.MIE holds.
+        "3:",
+        "li t0, {mie_msie}",
+        "csrw mie, t0",
+        "wfi",
+        "csrr t0, mip",
+        "andi t0, t0, {mip_msip}",
+        "beqz t0, 3b",
+        "la t0, {hart_main}",
+        "4:",
+        "csrw mepc, t0",
+        // An interrupt enabled in mie traps to mtvec from S-mode whatever mstatus.MIE holds.
+        "csrw mie, zero",
+        // Repeated addition: the release build's assembler rejects mul here.
+        "la sp, _stacks_start",
+        "addi t0, tp, 1",
+        "li t1, {hart_stacks_size}",
+        "5:",
+        "add sp, sp, t1",
+        "addi t0, t0, -1",
+        "bnez t0, 5b",
         "li t0, {mpp_mask}",
         "csrc mstatus, t0",
         "li t0, {mpp_s}",
         "csrs mstatus, t0",
-        "la t0, {kmain}",
-        "csrw mepc, t0",
         "csrw satp, zero",
         "li t0, {medeleg_all}",
         "csrw medeleg, t0",
@@ -52,9 +79,16 @@ unsafe extern "C" fn _start() -> ! {
         "csrw pmpcfg0, t0",
         // QEMU's reset code leaves the hart id in a0 and the device tree address in a1.
         "mret",
-        "3:",
+        "6:",
+        "csrw mie, zero",
+        "7:",
         "wfi",
-        "j 3b",
+        "j 7b",
+        max_harts = const hart::MAX_HARTS,
+        hart_stacks_size = const hart::HART_STACKS_SIZE,
+        mie_msie = const MIE_MSIE,
+        mip_msip = const MIP_MSIP,
+        hart_main = sym hart::hart_main,
         mpp_mask = const MSTATUS_MPP_MASK,
         mpp_s = const MSTATUS_MPP_S,
         pmpaddr_all = const PMPADDR_ALL,

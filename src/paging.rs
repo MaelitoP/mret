@@ -5,6 +5,7 @@ use core::ops::Range;
 use core::ptr::{self, NonNull};
 
 use crate::Platform;
+use crate::hart;
 use crate::page::{self, PAGE_SIZE};
 
 const LEVELS: usize = 3;
@@ -44,8 +45,6 @@ unsafe extern "C" {
     static _text_start: [u8; 0];
     static _rodata_start: [u8; 0];
     static _data_start: [u8; 0];
-    static _stack_guard_start: [u8; 0];
-    static _stack_guard_end: [u8; 0];
 }
 
 #[derive(Clone, Copy)]
@@ -212,27 +211,27 @@ pub struct KernelSpace(AddressSpace);
 
 impl KernelSpace {
     /// Identity-maps the kernel image (text read/execute, rodata read-only, the rest read/write),
-    /// the rest of RAM, and the UART, PLIC and test device blocks of `platform`. The guard page
-    /// under the kernel stack stays unmapped.
+    /// the rest of RAM, and the UART, PLIC, CLINT and test device blocks of `platform`. The guard
+    /// page under each hart's kernel stack stays unmapped.
     pub fn new(pages: &mut page::Allocator, platform: &Platform) -> Result<Self, OutOfMemory> {
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
         let mut space = AddressSpace::with_root(root);
         let text_start = (&raw const _text_start).addr();
         let rodata_start = (&raw const _rodata_start).addr();
         let data_start = (&raw const _data_start).addr();
-        let stack_guard_start = (&raw const _stack_guard_start).addr();
-        let stack_guard_end = (&raw const _stack_guard_end).addr();
         space.identity_map(pages, text_start..rodata_start, Permissions::ReadExecute)?;
         space.identity_map(pages, rodata_start..data_start, Permissions::Read)?;
-        space.identity_map(pages, data_start..stack_guard_start, Permissions::ReadWrite)?;
-        space.identity_map(
-            pages,
-            stack_guard_end..platform.ram.end,
-            Permissions::ReadWrite,
-        )?;
+        let mut mapped_end = data_start;
+        for hart in 0..hart::MAX_HARTS {
+            let guard = hart::stack_guard(hart);
+            space.identity_map(pages, mapped_end..guard.start, Permissions::ReadWrite)?;
+            mapped_end = guard.end;
+        }
+        space.identity_map(pages, mapped_end..platform.ram.end, Permissions::ReadWrite)?;
         let block_device = platform.block_device.as_ref().map(|device| &device.reg);
         for mmio in [&platform.uart, &platform.plic, &platform.test_device]
             .into_iter()
+            .chain(&platform.clint)
             .chain(block_device)
         {
             space.identity_map(pages, mmio.clone(), Permissions::ReadWrite)?;
@@ -253,6 +252,40 @@ impl KernelSpace {
         // SAFETY: the caller guarantees it.
         unsafe { self.0.activate() };
     }
+
+    /// The value `satp` holds while this space is active, which another hart gives to `activate`.
+    pub fn satp(&self) -> usize {
+        self.0.satp()
+    }
+}
+
+/// Points `satp` at the address space whose `satp` value this is, which turns paging on if it was
+/// off.
+///
+/// # Safety
+///
+/// `satp` must come from `KernelSpace::satp` or `AddressSpace::satp`, and the space must meet the
+/// requirements of `AddressSpace::activate`.
+///
+/// # Panics
+///
+/// If the hart does not support Sv39: `satp` then ignores the write.
+pub unsafe fn activate(satp: usize) {
+    let active: usize;
+    // SAFETY: the caller guarantees the next instruction and the stack stay mapped.
+    unsafe {
+        asm!(
+            // A satp write does not order earlier page table stores before later translations.
+            "sfence.vma",
+            "csrw satp, {satp}",
+            "sfence.vma",
+            "csrr {active}, satp",
+            satp = in(reg) satp,
+            active = out(reg) active,
+            options(nostack),
+        );
+    }
+    assert_eq!(active, satp, "satp did not switch to Sv39");
 }
 
 /// A tree of Sv39 page tables that owns its root: a process's address space, or, inside
@@ -270,8 +303,9 @@ pub struct AddressSpace {
 // tables under `USER_ROOT_INDEX`: `map` asserts that for user mappings, and `empty_sibling`
 // starts every new root with that entry empty, so those tables belong to one space. The shared
 // kernel tables are never written again, and their leaves have A and D set, so the hart does
-// not write them either. `free` only checks the `satp` of the hart it runs on: a
-// second hart needs a record of where a space is active, or a shootdown, first.
+// not write them either. `free` only checks the `satp` of the hart it runs on: only hart
+// 0 activates a process's space. Another hart doing so needs a record of where a space is active,
+// or a shootdown, first.
 unsafe impl Send for AddressSpace {}
 
 impl AddressSpace {
@@ -754,22 +788,8 @@ impl AddressSpace {
     ///
     /// If the hart does not support Sv39: `satp` then ignores the write.
     pub unsafe fn activate(&self) {
-        let satp = self.satp();
-        let active: usize;
-        // SAFETY: the caller guarantees the next instruction and the stack stay mapped.
-        unsafe {
-            asm!(
-                // A satp write does not order earlier page table stores before later translations.
-                "sfence.vma",
-                "csrw satp, {satp}",
-                "sfence.vma",
-                "csrr {active}, satp",
-                satp = in(reg) satp,
-                active = out(reg) active,
-                options(nostack),
-            );
-        }
-        assert_eq!(active, satp, "satp did not switch to Sv39");
+        // SAFETY: the caller guarantees it.
+        unsafe { activate(self.satp()) };
     }
 
     /// The value `activate` writes to `satp`.

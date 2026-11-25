@@ -1,9 +1,9 @@
-use crate::lock::InterruptLock;
+use crate::lock::SpinLock;
 use crate::process::Process;
 use crate::trap::{self, TrapFrame};
 
 /// Empty until `kmain` adds the processes.
-pub static SCHEDULER: InterruptLock<Scheduler> = InterruptLock::new(Scheduler::new());
+pub static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
 
 /// How many processes can exist at once.
 pub const MAX_PROCESSES: usize = 8;

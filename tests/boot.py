@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Boots the kernel in QEMU and checks its console output and exit code.
 
-Usage: tests/boot.py [--no-disk | --no-filesystem] [cargo run options, such as --release]
+Usage: tests/boot.py [--harts N] [--no-disk | --no-filesystem] [cargo run options, such as --release]
+
+With --harts N, QEMU runs N harts instead of one: each hart but the first must say that it reached
+the kernel, in order, up to the MAX_HARTS the kernel has stacks for.
 
 With --no-disk, QEMU runs without the disk: the kernel must say so in place of the block device's
 lines and of everything after them, since it has no program to run. With --no-filesystem, the disk
@@ -32,6 +35,9 @@ LINES_FROM_BLOCK_DEVICE = r"(?ms)^virtio block device at .*"
 LINES_FROM_PROCESSES = r"(?ms)^created process .*"
 NO_FILESYSTEM_LINE = "no filesystem: bad magic\n"
 FILESYSTEM_LINES = r"(?m)^filesystem: .*\n(?:.*\n)*?missing: .*\n"
+# hart::MAX_HARTS in src/hart.rs.
+MAX_HARTS = 8
+HART_LINES = r"(?m)(?:^hart \d+ running in S-mode\n)+"
 PROMPT = "\n> "
 # An empty line, and Enter as a terminal sends it.
 COMMANDS = "\nsecond\rmissing\nfaults\nfork\nexit\n"
@@ -39,12 +45,26 @@ COMMANDS = "\nsecond\rmissing\nfaults\nfork\nexit\n"
 
 def main():
     arguments = sys.argv[1:]
-    expected = EXPECTED.read_text()
+    harts = 1
+    if "--harts" in arguments:
+        index = arguments.index("--harts")
+        value = arguments[index + 1 : index + 2]
+        if not value or not value[0].isdecimal() or int(value[0]) == 0:
+            return fail("--harts takes a number of harts", "")
+        harts = int(value[0])
+        del arguments[index : index + 2]
+    hart_lines = ""
+    if harts > MAX_HARTS:
+        hart_lines = f"{harts} harts, of which only {MAX_HARTS} have stacks\n"
+    for hart in range(1, min(harts, MAX_HARTS)):
+        hart_lines += f"hart {hart} running in S-mode\n"
+    expected = replace(EXPECTED.read_text(), HART_LINES, hart_lines)
     if "--no-disk" in arguments and "--no-filesystem" in arguments:
         return fail("--no-disk and --no-filesystem exclude each other", "")
     if "--no-disk" in arguments:
         arguments.remove("--no-disk")
-        return boot(arguments, "none", replace(expected, LINES_FROM_BLOCK_DEVICE, NO_DISK_LINES))
+        expected = replace(expected, LINES_FROM_BLOCK_DEVICE, NO_DISK_LINES)
+        return boot(arguments, harts, "none", expected)
     if "--no-filesystem" in arguments:
         arguments.remove("--no-filesystem")
         expected = replace(expected, FILESYSTEM_LINES, NO_FILESYSTEM_LINE)
@@ -52,8 +72,8 @@ def main():
         with tempfile.NamedTemporaryFile() as disk:
             disk.write(bytes(DISK_SIZE))
             disk.flush()
-            return boot(arguments, disk.name, expected)
-    return boot(arguments, None, expected)
+            return boot(arguments, harts, disk.name, expected)
+    return boot(arguments, harts, None, expected)
 
 
 def replace(expected, lines, line):
@@ -63,7 +83,7 @@ def replace(expected, lines, line):
     return expected
 
 
-def boot(arguments, disk, expected):
+def boot(arguments, harts, disk, expected):
     environment = dict(os.environ)
     environment.pop(DISK_VARIABLE, None)
     if disk is not None:
@@ -73,7 +93,7 @@ def boot(arguments, disk, expected):
     # before the first timer tick switches between them, whatever the host's speed, but for the
     # waits on the disk: see "Boot test" in ARCHITECTURE.md.
     # -m is not QEMU's default 128M, so the kernel must read the RAM size from the device tree.
-    command += ["--", "-icount", "shift=7", "-m", "256M"]
+    command += ["--", "-icount", "shift=7", "-m", "256M", "-smp", str(harts)]
     process = subprocess.Popen(
         command,
         cwd=ROOT,
