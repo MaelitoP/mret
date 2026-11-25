@@ -8,13 +8,20 @@ use crate::elf::{self, Elf};
 use crate::filesystem::{self, File};
 use crate::page::{self, PAGE_SIZE};
 use crate::paging::{self, AddressSpace, OutOfMemory, Permissions};
+
+// A region per segment, and the stack's.
+const _: () = assert!(elf::MAX_SEGMENTS < paging::MAX_REGIONS);
 use crate::trap::TrapFrame;
 
 // The last page of the user range is never mapped: an access that runs past the stack faults.
 const STACK_TOP: usize = paging::USER_END - PAGE_SIZE;
-const STACK_BOTTOM: usize = STACK_TOP - PAGE_SIZE;
-/// Where a program's segments may be mapped: the user range below the stack page.
-const SEGMENT_RANGE: Range<usize> = paging::USER_START..STACK_BOTTOM;
+const STACK_PAGE_COUNT: usize = 16;
+/// The lowest address the stack may grow down to.
+const STACK_LIMIT: usize = STACK_TOP - STACK_PAGE_COUNT * PAGE_SIZE;
+const FIRST_STACK_PAGE: usize = STACK_TOP - PAGE_SIZE;
+/// Where a program's segments may be mapped: the user range below the stack, less one page that
+/// is never mapped, so that a stack that grows past its limit faults.
+const SEGMENT_RANGE: Range<usize> = paging::USER_START..STACK_LIMIT - PAGE_SIZE;
 
 #[derive(Debug)]
 pub enum Error {
@@ -52,11 +59,13 @@ impl From<OutOfMemory> for Error {
 }
 
 /// Reads the program in `file`, an ELF executable that is not trusted, and checks it with
-/// `Elf::parse` before it maps anything. Then maps the pages of every segment with the segment's
-/// permissions and reads the segment's bytes from the file into them, maps one stack page below
-/// `STACK_TOP`, copies `text` to the top of the stack page, and returns the frame the program
-/// starts from: its entry point, the text's address and length in `a0` and `a1`, and the stack
-/// pointer below the text.
+/// `Elf::parse` before it maps anything. Then records every segment as a region of `space`, maps
+/// its pages with the segment's permissions and reads the segment's bytes from the file into them,
+/// except the pages of a writable segment that hold no byte of the file: those are allocated when
+/// the program first touches them. The stack is a region of `STACK_PAGE_COUNT` pages below
+/// `STACK_TOP`, of which only the first is mapped. Copies `text` to the top of that page, and
+/// returns the frame the program starts from: its entry point, the text's address and length in
+/// `a0` and `a1`, and the stack pointer below the text.
 ///
 /// It waits for the disk as `virtio_block::read_sector` does, with `pages` borrowed all along.
 ///
@@ -67,8 +76,8 @@ impl From<OutOfMemory> for Error {
 ///
 /// # Panics
 ///
-/// If `space` already maps one of the program's pages or the stack page, or if `text` is larger
-/// than half a page.
+/// If `space` already maps one of the program's pages or the first stack page, if it has too few
+/// free region slots for the segments and the stack, or if `text` is larger than half a page.
 pub fn load(
     space: &mut AddressSpace,
     pages: &mut page::Allocator,
@@ -86,10 +95,17 @@ pub fn load(
     let program = Elf::parse(prefix, file.size(), SEGMENT_RANGE)?;
     for segment in program.segments() {
         let data = segment.data_range();
+        let permissions = segment.permissions();
+        space.add_region(segment.page_range(), permissions);
         for vaddr in segment.page_range().step_by(PAGE_SIZE) {
-            let page = space.map_user(pages, vaddr, segment.permissions())?;
             let start = data.start.max(vaddr);
             let end = data.end.min(vaddr + PAGE_SIZE);
+            // Left to the first touch only where no fetch can be that touch: a page the kernel
+            // zeroes and U-mode then executes needs a `fence.i`.
+            if start >= end && matches!(permissions, Permissions::ReadWrite) {
+                continue;
+            }
+            let page = space.map_user(pages, vaddr, permissions)?;
             if start < end {
                 // SAFETY: `page` is a whole page that `alloc` zeroed, no reference to it exists,
                 // and `vaddr <= start < end <= vaddr + PAGE_SIZE`.
@@ -100,13 +116,14 @@ pub fn load(
             }
         }
     }
-    let stack = space.map_user(pages, STACK_BOTTOM, Permissions::ReadWrite)?;
+    space.add_region(STACK_LIMIT..STACK_TOP, Permissions::ReadWrite);
+    let stack = space.map_user(pages, FIRST_STACK_PAGE, Permissions::ReadWrite)?;
     let text_offset = PAGE_SIZE - text.len();
     // SAFETY: `stack` is a fresh page with `text.len()` bytes from `text_offset`.
     unsafe {
         ptr::copy_nonoverlapping(text.as_ptr(), stack.as_ptr().add(text_offset), text.len());
     }
-    let text_address = STACK_BOTTOM + text_offset;
+    let text_address = FIRST_STACK_PAGE + text_offset;
     // The stack pointer stays 16-byte aligned.
     let stack_pointer = text_address - text_address % 16;
     // The program was written through its pages' physical addresses: instruction fetch is not

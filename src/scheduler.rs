@@ -56,6 +56,15 @@ impl Scheduler {
             .expect("the current process has not exited")
     }
 
+    /// # Panics
+    ///
+    /// As for `current`.
+    pub fn current_mut(&mut self) -> &mut Process {
+        self.processes[self.current]
+            .as_mut()
+            .expect("the current process has not exited")
+    }
+
     /// Suspends the current process with `frame`, the state its trap interrupted, and makes the
     /// next process current: `satp` holds its address space and `frame` the state it resumes from.
     /// When no other process is left, the next one is the current one.
@@ -64,10 +73,7 @@ impl Scheduler {
     ///
     /// If no process was added, or if the current process has exited.
     pub fn switch(&mut self, frame: &mut TrapFrame) {
-        self.processes[self.current]
-            .as_mut()
-            .expect("the current process has not exited")
-            .suspend(frame);
+        self.current_mut().suspend(frame);
         self.current = self.next_other().unwrap_or(self.current);
         self.resume_current(frame);
     }

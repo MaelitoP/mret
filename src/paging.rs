@@ -1,4 +1,5 @@
 use core::arch::asm;
+use core::fmt;
 use core::mem;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
@@ -21,6 +22,8 @@ const ROOT_ENTRY_SHIFT: usize = PAGE_SHIFT + INDEX_BITS * (LEVELS - 1);
 /// The first user virtual address: the user range is the gigabyte that starts here.
 pub const USER_START: usize = USER_ROOT_INDEX << ROOT_ENTRY_SHIFT;
 pub const USER_END: usize = (USER_ROOT_INDEX + 1) << ROOT_ENTRY_SHIFT;
+/// How many regions an address space records.
+pub const MAX_REGIONS: usize = 9;
 
 const PTE_VALID: usize = 1 << 0;
 const PTE_READ: usize = 1 << 1;
@@ -53,6 +56,35 @@ impl Permissions {
             Self::ReadExecute => PTE_READ | PTE_EXECUTE,
         }
     }
+
+    fn allows(self, access: Access) -> bool {
+        self.bits() & access.bits() == access.bits()
+    }
+}
+
+/// What a process does to a byte of its memory.
+#[derive(Clone, Copy)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+impl Access {
+    // An entry cannot say write-only.
+    fn bits(self) -> usize {
+        match self {
+            Self::Read => PTE_READ,
+            Self::Write => PTE_READ | PTE_WRITE,
+            Self::Execute => PTE_EXECUTE,
+        }
+    }
+}
+
+/// A range of user addresses a process may touch, whether or not its pages are allocated yet.
+struct Region {
+    range: Range<usize>,
+    permissions: Permissions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,8 +105,29 @@ impl Privilege {
 #[derive(Debug)]
 pub struct OutOfMemory;
 
+/// Why the kernel could not make an access to user memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BadAddress;
+pub enum AccessError {
+    /// The address is in no region of the process, or its region does not allow the access.
+    BadAddress,
+    /// The page is the process's, and no page is left to allocate it.
+    OutOfMemory,
+}
+
+impl fmt::Display for AccessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BadAddress => "bad address",
+            Self::OutOfMemory => "out of memory",
+        })
+    }
+}
+
+impl From<OutOfMemory> for AccessError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -133,7 +186,7 @@ impl KernelSpace {
     /// under the kernel stack stays unmapped.
     pub fn new(pages: &mut page::Allocator, platform: &Platform) -> Result<Self, OutOfMemory> {
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
-        let mut space = AddressSpace { root };
+        let mut space = AddressSpace::with_root(root);
         let text_start = (&raw const _text_start).addr();
         let rodata_start = (&raw const _rodata_start).addr();
         let data_start = (&raw const _data_start).addr();
@@ -173,10 +226,13 @@ impl KernelSpace {
 }
 
 /// A tree of Sv39 page tables that owns its root: a process's address space, or, inside
-/// `KernelSpace`, the kernel's. `map_user`, `read_user`, `write_user` and `free` are for a process's space:
-/// `KernelSpace` hides them. It has no `Drop`: a space dropped without `free` leaks its pages.
+/// `KernelSpace`, the kernel's. `add_region`, `resolve_fault`, `map_user`, `read_user`,
+/// `write_user`, `prepare_write_user` and `free` are for a process's space: `KernelSpace` hides them. It has no `Drop`: a space dropped without `free` leaks its pages.
 pub struct AddressSpace {
     root: NonNull<Entry>,
+    regions: [Option<Region>; MAX_REGIONS],
+    // The pages this space took from the allocator: its root, its tables and its user pages.
+    page_count: usize,
 }
 
 // SAFETY: once `KernelSpace::new` has returned, a space only writes its own root and the
@@ -188,6 +244,14 @@ pub struct AddressSpace {
 unsafe impl Send for AddressSpace {}
 
 impl AddressSpace {
+    fn with_root(root: NonNull<Entry>) -> Self {
+        Self {
+            root,
+            regions: [const { None }; MAX_REGIONS],
+            page_count: 1,
+        }
+    }
+
     /// Builds the address space of a process from `kernel`, the kernel's address space: the root
     /// is new, the tables below it are shared, and no user page is mapped yet.
     ///
@@ -205,8 +269,8 @@ impl AddressSpace {
         kernel.0.empty_sibling(pages)
     }
 
-    /// Builds an address space with the kernel mappings of this one and no user page: a new
-    /// root that shares every table of this one outside the user range.
+    /// Builds an address space with the kernel mappings of this one, no user page and no region:
+    /// a new root that shares every table of this one outside the user range.
     pub fn empty_sibling(&self, pages: &mut page::Allocator) -> Result<Self, OutOfMemory> {
         let root: NonNull<Entry> = pages.alloc().ok_or(OutOfMemory)?.cast();
         // SAFETY: both roots are whole pages, and `root` is a new page.
@@ -214,7 +278,66 @@ impl AddressSpace {
             root.copy_from_nonoverlapping(self.root, ENTRIES_PER_TABLE);
             root.add(USER_ROOT_INDEX).write(Entry(0));
         }
-        Ok(Self { root })
+        Ok(Self::with_root(root))
+    }
+
+    /// How many pages this space took from the allocator and `free` returns.
+    pub fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    /// Records that the process may touch `range` with `permissions`. A page of the range that
+    /// is not mapped is allocated, zeroed, when the process first touches it (`resolve_fault`).
+    ///
+    /// `range` must be whole pages of the user range, overlapping no other region.
+    ///
+    /// # Panics
+    ///
+    /// If the space already has `MAX_REGIONS` regions.
+    pub fn add_region(&mut self, range: Range<usize>, permissions: Permissions) {
+        let slot = self
+            .regions
+            .iter_mut()
+            .find(|region| region.is_none())
+            .expect("no free region slot");
+        *slot = Some(Region { range, permissions });
+    }
+
+    /// Makes the access a page fault refused possible, when the process may make it: maps a
+    /// zeroed page at `vaddr` if a region that allows `access` holds it and its page is not
+    /// mapped yet.
+    ///
+    /// # Errors
+    ///
+    /// `BadAddress` if no region holds `vaddr`, if its region does not allow `access` or is
+    /// executable, or if the page is already mapped, so that the entry itself refused the
+    /// access. `OutOfMemory` if no page is left.
+    pub fn resolve_fault(
+        &mut self,
+        pages: &mut page::Allocator,
+        vaddr: usize,
+        access: Access,
+    ) -> Result<(), AccessError> {
+        let permissions = self
+            .regions
+            .iter()
+            .flatten()
+            .find(|region| region.range.contains(&vaddr))
+            .map(|region| region.permissions)
+            .ok_or(AccessError::BadAddress)?;
+        // A zeroed page that U-mode could execute would need a `fence.i`.
+        if !permissions.allows(access)
+            || permissions.allows(Access::Execute)
+            || self.level0_entry(vaddr).is_some_and(Entry::is_valid)
+        {
+            return Err(AccessError::BadAddress);
+        }
+        self.map_user(pages, vaddr - vaddr % PAGE_SIZE, permissions)?;
+        // The hart may have cached that the page was not mapped. Not the form for one address:
+        // `map` may have linked a new table, and that form only covers leaves.
+        // SAFETY: `sfence.vma` only drops this hart's cached translations.
+        unsafe { asm!("sfence.vma", options(nostack)) };
+        Ok(())
     }
 
     /// Returns to `pages` every page this space owns: its user pages, the tables that map them
@@ -276,6 +399,7 @@ impl AddressSpace {
             unsafe { pages.free(page) };
             return Err(error);
         }
+        self.page_count += 1;
         Ok(page)
     }
 
@@ -313,6 +437,7 @@ impl AddressSpace {
                 next = Entry::table(pages.alloc().ok_or(OutOfMemory)?);
                 // SAFETY: same entry as the read above.
                 unsafe { entry.write(next) };
+                self.page_count += 1;
             }
             // `map` never writes a leaf above level 0, so a valid entry here points to a table.
             table = next.child().as_ptr();
@@ -330,19 +455,25 @@ impl AddressSpace {
     }
 
     /// Copies the bytes at user virtual address `source` into `destination`, through the identity
-    /// mapping of each page: the kernel never reads a user page through its user address. A
+    /// mapping of each page: the kernel never reads a user page through its user address. A page
+    /// the process may read and has not touched yet is allocated, as its own access would. A
     /// `destination` of length 0 reads nothing and checks nothing.
     ///
     /// # Errors
     ///
-    /// `BadAddress` if a byte of the range is not on a readable user page of this space: unmapped,
-    /// mapped for the kernel only, or not in the lower half. `destination` may then hold part of
-    /// the range.
-    pub fn read_user(&self, source: usize, destination: &mut [u8]) -> Result<(), BadAddress> {
+    /// `BadAddress` if a byte of the range is not one the process may read: in no region, mapped
+    /// for the kernel only, or not in the lower half. `OutOfMemory` if a page it has not touched
+    /// yet cannot be allocated. `destination` may then hold part of the range.
+    pub fn read_user(
+        &mut self,
+        pages: &mut page::Allocator,
+        source: usize,
+        destination: &mut [u8],
+    ) -> Result<(), AccessError> {
         let mut vaddr = source;
         let mut rest = destination;
         while !rest.is_empty() {
-            let (paddr, len) = self.user_chunk(vaddr, rest.len(), Permissions::Read)?;
+            let (paddr, len) = self.user_chunk(pages, vaddr, rest.len(), Access::Read)?;
             let (chunk, tail) = mem::take(&mut rest).split_at_mut(len);
             // SAFETY: `paddr..paddr + len` is inside one user page, which `map_user` took from
             // `page::ALLOCATOR`: free RAM, identity-mapped in every address space. No reference to
@@ -354,7 +485,7 @@ impl AddressSpace {
                     len,
                 )
             };
-            // Cannot wrap: `translate_user` refuses every address from `LOWER_HALF_END` up.
+            // Cannot wrap: `level0_entry` refuses every address from `LOWER_HALF_END` up.
             vaddr += len;
             rest = tail;
         }
@@ -366,13 +497,18 @@ impl AddressSpace {
     ///
     /// # Errors
     ///
-    /// `BadAddress` if a byte of the range is not on a writable user page of this space. Part of
-    /// `source` may then be written.
-    pub fn write_user(&self, destination: usize, source: &[u8]) -> Result<(), BadAddress> {
+    /// `BadAddress` if a byte of the range is not one the process may write, `OutOfMemory` if a
+    /// page it has not touched yet cannot be allocated. Part of `source` may then be written.
+    pub fn write_user(
+        &mut self,
+        pages: &mut page::Allocator,
+        destination: usize,
+        source: &[u8],
+    ) -> Result<(), AccessError> {
         let mut vaddr = destination;
         let mut rest = source;
         while !rest.is_empty() {
-            let (paddr, len) = self.user_chunk(vaddr, rest.len(), Permissions::ReadWrite)?;
+            let (paddr, len) = self.user_chunk(pages, vaddr, rest.len(), Access::Write)?;
             let (chunk, tail) = rest.split_at(len);
             // SAFETY: as in `read_user`, with the user page as the destination. `Elf::parse`
             // refuses a segment that is writable and executable, so no `fence.i` is needed.
@@ -389,16 +525,22 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Checks what `write_user` checks for `length` bytes at `start`, and writes nothing.
+    /// Does what `write_user` does for `length` bytes at `start` short of writing them: a
+    /// `write_user` inside the range then cannot fail.
     ///
     /// # Errors
     ///
-    /// `BadAddress` if a byte of the range is not on a writable user page of this space.
-    pub fn check_write_user(&self, start: usize, length: usize) -> Result<(), BadAddress> {
+    /// As for `write_user`.
+    pub fn prepare_write_user(
+        &mut self,
+        pages: &mut page::Allocator,
+        start: usize,
+        length: usize,
+    ) -> Result<(), AccessError> {
         let mut vaddr = start;
         let mut rest = length;
         while rest > 0 {
-            let (_, len) = self.user_chunk(vaddr, rest, Permissions::ReadWrite)?;
+            let (_, len) = self.user_chunk(pages, vaddr, rest, Access::Write)?;
             vaddr += len;
             rest -= len;
         }
@@ -406,19 +548,34 @@ impl AddressSpace {
     }
 
     /// The physical address of user address `vaddr`, and how many of the `length` bytes from
-    /// there are on its page.
+    /// there are on its page. Resolves what would be a page fault for the process.
     fn user_chunk(
-        &self,
+        &mut self,
+        pages: &mut page::Allocator,
         vaddr: usize,
         length: usize,
-        permissions: Permissions,
-    ) -> Result<(usize, usize), BadAddress> {
-        let paddr = self.translate_user(vaddr, permissions).ok_or(BadAddress)?;
+        access: Access,
+    ) -> Result<(usize, usize), AccessError> {
+        let paddr = match self.translate_user(vaddr, access) {
+            Some(paddr) => paddr,
+            None => {
+                self.resolve_fault(pages, vaddr, access)?;
+                self.translate_user(vaddr, access)
+                    .expect("resolve_fault mapped the page with its region's permissions")
+            }
+        };
         Ok((paddr, length.min(PAGE_SIZE - vaddr % PAGE_SIZE)))
     }
 
-    /// The physical address `vaddr` maps to, if its page is a user page that allows `permissions`.
-    fn translate_user(&self, vaddr: usize, permissions: Permissions) -> Option<usize> {
+    /// The physical address `vaddr` maps to, if its page is a user page that allows `access`.
+    fn translate_user(&self, vaddr: usize, access: Access) -> Option<usize> {
+        let leaf = self.level0_entry(vaddr)?;
+        let needed = PTE_VALID | PTE_USER | access.bits();
+        (leaf.0 & needed == needed).then(|| leaf.paddr() + vaddr % PAGE_SIZE)
+    }
+
+    /// The level 0 entry for `vaddr`, valid or not, if the tables above it exist.
+    fn level0_entry(&self, vaddr: usize) -> Option<Entry> {
         // `index` ignores the bits above the lower half, so a non-canonical address would alias
         // one in it.
         if vaddr >= LOWER_HALF_END {
@@ -435,9 +592,7 @@ impl AddressSpace {
             table = entry.child().as_ptr();
         }
         // SAFETY: `table` is a level 0 table reached through table entries.
-        let leaf = unsafe { table.add(index(vaddr, 0)).read() };
-        let needed = PTE_VALID | PTE_USER | permissions.bits();
-        (leaf.0 & needed == needed).then(|| leaf.paddr() + vaddr % PAGE_SIZE)
+        Some(unsafe { table.add(index(vaddr, 0)).read() })
     }
 
     /// Points `satp` at this address space, which turns paging on if it was off.
@@ -446,7 +601,8 @@ impl AddressSpace {
     ///
     /// Everything the kernel touches (code, data, stack, MMIO, the trap vector) must be mapped
     /// at the address it is used at, with the permissions that use needs. The tables must not be
-    /// freed or changed while `satp` refers to them.
+    /// freed while `satp` refers to them, and may only gain user mappings there, each followed by
+    /// an `sfence.vma` that covers it.
     ///
     /// # Panics
     ///

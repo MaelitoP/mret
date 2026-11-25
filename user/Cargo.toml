@@ -26,3 +26,8 @@ bench = false
 name = "shell"
 test = false
 bench = false
+
+[[bin]]
+name = "faults"
+test = false
+bench = false

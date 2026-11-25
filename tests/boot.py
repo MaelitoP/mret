@@ -34,7 +34,7 @@ NO_FILESYSTEM_LINE = "no filesystem: bad magic\n"
 FILESYSTEM_LINES = r"(?m)^filesystem: .*\n(?:.*\n)*?missing: .*\n"
 PROMPT = "\n> "
 # An empty line, and Enter as a terminal sends it.
-COMMANDS = "\nsecond\rmissing\nexit\n"
+COMMANDS = "\nsecond\rmissing\nfaults\nexit\n"
 
 
 def main():

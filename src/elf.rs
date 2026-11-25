@@ -11,7 +11,7 @@ const TYPE_EXECUTABLE: u16 = 2;
 const MACHINE_RISCV: u16 = 243;
 const HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
-const MAX_SEGMENTS: usize = 8;
+pub const MAX_SEGMENTS: usize = 8;
 /// How many of a file's first bytes `Elf::parse` is given: the ELF header and the program headers
 /// must end inside them.
 pub const PREFIX_SIZE: usize = 1024;

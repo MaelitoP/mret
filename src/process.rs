@@ -1,6 +1,6 @@
 use crate::filesystem::File;
 use crate::page;
-use crate::paging::{AddressSpace, BadAddress, KernelSpace};
+use crate::paging::{Access, AccessError, AddressSpace, KernelSpace};
 use crate::trap::TrapFrame;
 use crate::user;
 
@@ -8,7 +8,6 @@ use crate::user;
 pub struct Process {
     address_space: AddressSpace,
     frame: TrapFrame,
-    page_count: usize,
     is_shell: bool,
 }
 
@@ -69,7 +68,6 @@ impl Process {
             Ok(frame) => Ok(Self {
                 address_space,
                 frame,
-                page_count: free_before - pages.free_count(),
                 is_shell: false,
             }),
             Err(error) => {
@@ -81,7 +79,7 @@ impl Process {
     }
 
     /// Returns the process's pages and page tables to `pages`, and whether `pages` got back as
-    /// many pages as `new` or `replacement` took.
+    /// many pages as its address space took, at its creation and since.
     ///
     /// # Panics
     ///
@@ -89,8 +87,9 @@ impl Process {
     #[must_use]
     pub fn free(self, pages: &mut page::Allocator) -> bool {
         let free_before = pages.free_count();
+        let page_count = self.address_space.page_count();
         self.address_space.free(pages);
-        pages.free_count() - free_before == self.page_count
+        pages.free_count() - free_before == page_count
     }
 
     /// The value `satp` holds while this process runs.
@@ -103,29 +102,57 @@ impl Process {
     ///
     /// # Errors
     ///
-    /// `BadAddress` if a byte of the range is not on a readable user page of this process.
-    pub fn read_user(&self, source: usize, destination: &mut [u8]) -> Result<(), BadAddress> {
-        self.address_space.read_user(source, destination)
+    /// As for `AddressSpace::read_user`.
+    pub fn read_user(
+        &mut self,
+        pages: &mut page::Allocator,
+        source: usize,
+        destination: &mut [u8],
+    ) -> Result<(), AccessError> {
+        self.address_space.read_user(pages, source, destination)
     }
 
     /// Copies `source` to user address `destination`, as `AddressSpace::write_user` does.
     ///
     /// # Errors
     ///
-    /// `BadAddress` if a byte of the range is not on a writable user page of this process.
-    pub fn write_user(&self, destination: usize, source: &[u8]) -> Result<(), BadAddress> {
-        self.address_space.write_user(destination, source)
+    /// As for `AddressSpace::write_user`.
+    pub fn write_user(
+        &mut self,
+        pages: &mut page::Allocator,
+        destination: usize,
+        source: &[u8],
+    ) -> Result<(), AccessError> {
+        self.address_space.write_user(pages, destination, source)
     }
 
-    /// Checks that `write_user` would accept `length` bytes at user address `start`, as
-    /// `AddressSpace::check_write_user` does.
+    /// Makes a `write_user` of `length` bytes at user address `start` unable to fail, as
+    /// `AddressSpace::prepare_write_user` does.
     ///
     /// # Errors
     ///
-    /// `BadAddress` if one of the `length` bytes at user address `start` is not on a writable
-    /// user page of this process.
-    pub fn check_write_user(&self, start: usize, length: usize) -> Result<(), BadAddress> {
-        self.address_space.check_write_user(start, length)
+    /// As for `AddressSpace::prepare_write_user`.
+    pub fn prepare_write_user(
+        &mut self,
+        pages: &mut page::Allocator,
+        start: usize,
+        length: usize,
+    ) -> Result<(), AccessError> {
+        self.address_space.prepare_write_user(pages, start, length)
+    }
+
+    /// Resolves a page fault of this process at `vaddr`, as `AddressSpace::resolve_fault` does.
+    ///
+    /// # Errors
+    ///
+    /// As for `AddressSpace::resolve_fault`.
+    pub fn resolve_fault(
+        &mut self,
+        pages: &mut page::Allocator,
+        vaddr: usize,
+        access: Access,
+    ) -> Result<(), AccessError> {
+        self.address_space.resolve_fault(pages, vaddr, access)
     }
 
     /// Whether the program is the shell: the kernel does not start another when it exits.
@@ -147,8 +174,8 @@ impl Process {
     /// first process, or by `replacement` from a process that meets this requirement.
     pub unsafe fn resume(&self) -> TrapFrame {
         // SAFETY: the caller guarantees that this space holds every mapping of the kernel's at
-        // the same addresses. Nothing maps into it afterwards, and `free` refuses the space `satp`
-        // holds.
+        // the same addresses. It only gains user mappings afterwards, in `resolve_fault`, which
+        // runs the `sfence.vma`, and `free` refuses the space `satp` holds.
         unsafe { self.address_space.activate() };
         self.frame
     }

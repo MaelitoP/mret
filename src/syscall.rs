@@ -3,7 +3,7 @@ use mretfs::NAME_SIZE;
 
 use crate::filesystem::{self, FILESYSTEM};
 use crate::page;
-use crate::paging::BadAddress;
+use crate::paging::AccessError;
 use crate::scheduler::SCHEDULER;
 use crate::test_device::{self, ExitCode};
 use crate::trap::TrapFrame;
@@ -14,9 +14,12 @@ const WRITE_BUFFER_SIZE: usize = 256;
 const READ_BUFFER_SIZE: usize = 256;
 const SHELL: &str = "shell";
 
-impl From<BadAddress> for Error {
-    fn from(_: BadAddress) -> Self {
-        Self::BadAddress
+impl From<AccessError> for Error {
+    fn from(error: AccessError) -> Self {
+        match error {
+            AccessError::BadAddress => Self::BadAddress,
+            AccessError::OutOfMemory => Self::OutOfMemory,
+        }
     }
 }
 
@@ -91,32 +94,46 @@ fn return_result(frame: &mut TrapFrame, result: Result<usize, Error>) {
 fn write(pointer: usize, length: usize) -> Result<usize, Error> {
     let mut buffer = [0; WRITE_BUFFER_SIZE];
     let bytes = &mut buffer[..length.min(WRITE_BUFFER_SIZE)];
-    SCHEDULER.lock().current().read_user(pointer, bytes)?;
+    SCHEDULER
+        .lock()
+        .current_mut()
+        .read_user(&mut page::ALLOCATOR.lock(), pointer, bytes)?;
     uart::print_bytes(bytes);
     Ok(bytes.len())
 }
 
 /// Moves bytes received on the console to user address `pointer`, at most `length` and at most
 /// `READ_BUFFER_SIZE` of them, and returns how many: 0 when none has arrived, since it never
-/// waits. The range it may write is checked first, so a call that fails takes no byte.
+/// waits. Every page of the range is mapped first, so a call that fails takes no byte.
 fn read(pointer: usize, length: usize) -> Result<usize, Error> {
     let mut buffer = [0; READ_BUFFER_SIZE];
     let bytes = &mut buffer[..length.min(READ_BUFFER_SIZE)];
-    let scheduler = SCHEDULER.lock();
-    let process = scheduler.current();
-    process.check_write_user(pointer, bytes.len())?;
+    let mut scheduler = SCHEDULER.lock();
+    let process = scheduler.current_mut();
+    let mut pages = page::ALLOCATOR.lock();
+    process.prepare_write_user(&mut pages, pointer, bytes.len())?;
     let count = uart::read_input(bytes);
-    process.write_user(pointer, &bytes[..count])?;
+    process.write_user(&mut pages, pointer, &bytes[..count])?;
     Ok(count)
 }
 
-/// Ends the current process with the status in `a0` and frees its memory. The last process is
-/// replaced with the shell instead, unless it is the shell or the shell cannot be loaded: the
-/// kernel then powers off without freeing it, since `satp` still holds its address space.
+/// Ends the current process with the status in `a0`, as `end_current` does.
 fn exit(frame: &mut TrapFrame) {
+    println!(
+        "process {} exited with status {}",
+        SCHEDULER.lock().current_index(),
+        frame.a0() as isize
+    );
+    end_current(frame);
+}
+
+/// Ends the current process and frees its memory: `frame` becomes the state of the next one.
+/// The last process is replaced with the shell instead, unless it is the shell or the shell
+/// cannot be loaded: the kernel then powers off without freeing it, since `satp` still holds its
+/// address space.
+pub fn end_current(frame: &mut TrapFrame) {
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index();
-    println!("process {index} exited with status {}", frame.a0() as isize);
     let Ok(exited) = scheduler.exit_current(frame) else {
         let is_shell = scheduler.current().is_shell();
         drop(scheduler);
@@ -140,12 +157,16 @@ fn exit(frame: &mut TrapFrame) {
 ///
 /// # Errors
 ///
-/// `BadAddress` if the name is not readable, `NotFound` if it is longer than `NAME_SIZE`, without
-/// reading it, and what `replace_program` fails with.
+/// `BadAddress` if the name is not readable, `OutOfMemory` if it is on a page not touched yet
+/// and no page is left, `NotFound` if it is longer than `NAME_SIZE`, without reading it, and what
+/// `replace_program` fails with.
 fn exec(frame: &mut TrapFrame) -> Result<(), Error> {
     let mut buffer = [0; NAME_SIZE];
     let name = buffer.get_mut(..frame.a1()).ok_or(Error::NotFound)?;
-    SCHEDULER.lock().current().read_user(frame.a0(), name)?;
+    SCHEDULER
+        .lock()
+        .current_mut()
+        .read_user(&mut page::ALLOCATOR.lock(), frame.a0(), name)?;
     replace_program(name, frame)
 }
 
