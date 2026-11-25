@@ -1,8 +1,8 @@
-use core::arch::asm;
 use core::fmt;
 use core::ops::Range;
 use core::ptr;
 use core::slice;
+use core::sync::atomic::{self, Ordering};
 
 use crate::elf::{self, Elf};
 use crate::filesystem::{self, File};
@@ -126,10 +126,10 @@ pub fn load(
     let text_address = FIRST_STACK_PAGE + text_offset;
     // The stack pointer stays 16-byte aligned.
     let stack_pointer = text_address - text_address % 16;
-    // The program was written through its pages' physical addresses: instruction fetch is not
-    // guaranteed to see those stores, and a page may have held another program's code.
-    // SAFETY: `fence.i` only orders this hart's instruction fetches after its stores.
-    unsafe { asm!("fence.i", options(nostack)) };
+    // The program was written through its pages' physical addresses, and a page may have held
+    // another program's code. The hart that runs it executes a `fence.i` first
+    // (`Process::resume`), which only covers another hart's stores after a data fence there.
+    atomic::fence(Ordering::SeqCst);
     Ok(TrapFrame::at_entry(
         program.entry(),
         stack_pointer,

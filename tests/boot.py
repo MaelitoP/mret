@@ -4,14 +4,17 @@
 Usage: tests/boot.py [--harts N] [--no-disk | --no-filesystem] [cargo run options, such as --release]
 
 With --harts N, QEMU runs N harts instead of one: each hart but the first must say that it reached
-the kernel, in order, up to the MAX_HARTS the kernel has stacks for.
+the kernel, in order, up to the MAX_HARTS the kernel has stacks for, and one of the harts must
+take a process that another hart was running. When that happens depends on the host, so those
+lines are counted and left out of the comparison.
 
 With --no-disk, QEMU runs without the disk: the kernel must say so in place of the block device's
 lines and of everything after them, since it has no program to run. With --no-filesystem, the disk
 is as large but holds only zeroes: the kernel must say so in place of the filesystem's lines, and
 that it has no program to run in place of the processes' lines.
 
-When the shell prompts, the script types COMMANDS.
+When the shell prompts, the script types COMMANDS, then KEY_AND_EXIT: with several harts, only once
+a hart has taken a process over.
 """
 
 import difflib
@@ -38,9 +41,15 @@ FILESYSTEM_LINES = r"(?m)^filesystem: .*\n(?:.*\n)*?missing: .*\n"
 # hart::MAX_HARTS in src/hart.rs.
 MAX_HARTS = 8
 HART_LINES = r"(?m)(?:^hart \d+ running in S-mode\n)+"
+# The line of a hart that leaves its idle loop with a process. Hart 0 prints the first one, at
+# boot, at a known place. With several harts, a hart prints another whenever its tick finds a
+# process ready, which the program `harts` makes sure of.
+TAKEOVER_LINE = r"(?m)^hart \d+ runs process \d+\n"
 PROMPT = "\n> "
 # An empty line, and Enter as a terminal sends it.
-COMMANDS = "\nsecond\rmissing\nfaults\nfork\nexit\n"
+COMMANDS = "\nsecond\rmissing\nfaults\nfork\nharts\n"
+# The key that ends `harts`.
+KEY_AND_EXIT = "\nexit\n"
 
 
 def main():
@@ -64,7 +73,7 @@ def main():
     if "--no-disk" in arguments:
         arguments.remove("--no-disk")
         expected = replace(expected, LINES_FROM_BLOCK_DEVICE, NO_DISK_LINES)
-        return boot(arguments, harts, "none", expected)
+        return boot(arguments, harts, "none", expected, False)
     if "--no-filesystem" in arguments:
         arguments.remove("--no-filesystem")
         expected = replace(expected, FILESYSTEM_LINES, NO_FILESYSTEM_LINE)
@@ -72,8 +81,8 @@ def main():
         with tempfile.NamedTemporaryFile() as disk:
             disk.write(bytes(DISK_SIZE))
             disk.flush()
-            return boot(arguments, harts, disk.name, expected)
-    return boot(arguments, harts, None, expected)
+            return boot(arguments, harts, disk.name, expected, False)
+    return boot(arguments, harts, None, expected, harts > 1)
 
 
 def replace(expected, lines, line):
@@ -83,7 +92,7 @@ def replace(expected, lines, line):
     return expected
 
 
-def boot(arguments, harts, disk, expected):
+def boot(arguments, harts, disk, expected, expects_takeover):
     environment = dict(os.environ)
     environment.pop(DISK_VARIABLE, None)
     if disk is not None:
@@ -115,14 +124,19 @@ def boot(arguments, harts, disk, expected):
     watchdog.start()
     try:
         with process:
-            output = converse(process)
+            output = converse(process, expects_takeover)
     finally:
         watchdog.cancel()
+    compared = output
+    if expects_takeover:
+        compared, takeovers = drop_takeovers(output)
+        if takeovers == 0:
+            return fail("no hart took a process over", output)
     if timed_out.is_set():
         return fail(f"no power-off after {TIMEOUT_SECONDS} s", output)
 
     # Addresses depend on the size of the kernel image.
-    masked = re.sub(r"0x[0-9a-f]+", "0x?", output)
+    masked = re.sub(r"0x[0-9a-f]+", "0x?", compared)
     if masked != expected:
         diff = difflib.unified_diff(
             expected.splitlines(keepends=True),
@@ -138,20 +152,44 @@ def boot(arguments, harts, disk, expected):
     return 0
 
 
-def converse(process):
-    """Returns the console output, having typed COMMANDS once the shell prompted.
+def drop_takeovers(output):
+    """Returns the output without the lines of the harts that took a process over, and how many
+    such lines there were. The first line of the kind is hart 0's at boot, and stays."""
+    lines = re.findall(TAKEOVER_LINE, output)
+    if not lines:
+        return output, 0
+    head, tail = output.split(lines[0], 1)
+    return head + lines[0] + re.sub(TAKEOVER_LINE, "", tail), len(lines) - 1
 
-    Not before: QEMU's UART drops what it received when the kernel sets it up.
+
+def converse(process, expects_takeover):
+    """Returns the console output, having typed COMMANDS once the shell prompted, then
+    KEY_AND_EXIT: at once, or once a hart has taken a process over when one must.
+
+    Not before the prompt: QEMU's UART drops what it received when the kernel sets it up.
     """
-    output = ""
-    while not output.endswith(PROMPT):
-        character = process.stdout.read(1)
-        if not character:
-            return output
-        output += character
+    output = read_until(process, "", lambda output: output.endswith(PROMPT))
+    if not output.endswith(PROMPT):
+        return output
     process.stdin.write(COMMANDS)
+    if expects_takeover:
+        process.stdin.flush()
+        output = read_until(process, output, lambda output: drop_takeovers(output)[1] > 0)
+        if drop_takeovers(output)[1] == 0:
+            return output
+    process.stdin.write(KEY_AND_EXIT)
     process.stdin.flush()
     return output + process.stdout.read()
+
+
+def read_until(process, output, is_reached):
+    """Returns `output` with what the console printed until `is_reached` held, or until its end."""
+    while not is_reached(output):
+        character = process.stdout.read(1)
+        if not character:
+            break
+        output += character
+    return output
 
 
 def fail(reason, output):

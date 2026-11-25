@@ -1,6 +1,12 @@
+use core::arch::asm;
+
+use crate::hart;
 use crate::lock::SpinLock;
+use crate::paging;
 use crate::process::Process;
+use crate::timer;
 use crate::trap::{self, TrapFrame};
+use crate::uart::println;
 
 /// Empty until `kmain` adds the processes.
 pub static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
@@ -11,17 +17,33 @@ pub const MAX_PROCESSES: usize = 8;
 // `page::Allocator` counts the owners of a page, at most one per process, in a byte.
 const _: () = assert!(MAX_PROCESSES <= u8::MAX as usize);
 
-/// The processes, and which one U-mode runs. They take turns in the order of their slots. A
-/// process's index in the table is its number, and stays its number until it exits: its slot is
-/// then `None`, and the next process added takes the first such slot.
+/// The processes, and which one each hart runs. A process no hart runs is ready: a hart takes
+/// the next one in the order of the slots. A process's index in the table is its number, and
+/// stays its number until it exits: its slot is then `None`, and the next process added takes the
+/// first such slot.
 ///
 /// Every process was built by `Process::new` from the space `KernelSpace::new` returned,
-/// the one the kernel ran in before the first process, or by `Process::replacement` or
+/// the one a hart holds while it runs no process, or by `Process::replacement` or
 /// `Process::fork` from such a process: `add` and `replace_current` require it, `switch` and `run`
 /// rely on it.
+///
+/// Whenever the lock on the scheduler is released, the `satp` of each hart holds the address
+/// space of the process `current` names for it, or the kernel's when it names none. So no hart
+/// holds a translation of a space another hart changes or frees.
 pub struct Scheduler {
     processes: [Option<Process>; MAX_PROCESSES],
-    current: usize,
+    /// The process each hart runs, `None` while the hart idles.
+    current: [Option<usize>; hart::MAX_HARTS],
+}
+
+/// What a hart does once its trap handler is done.
+#[must_use = "a hart left idle must call `run`"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Returns to U-mode, in the process whose state the trap's frame holds.
+    Resume,
+    /// Has no process to return to: its frame is stale, and it must call `run`.
+    Idle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +53,7 @@ impl Scheduler {
     const fn new() -> Self {
         Self {
             processes: [const { None }; MAX_PROCESSES],
-            current: 0,
+            current: [None; hart::MAX_HARTS],
         }
     }
 
@@ -62,20 +84,27 @@ impl Scheduler {
         index
     }
 
-    /// Whether another process than the current one exists.
-    pub fn has_other(&self) -> bool {
-        self.next_other().is_some()
+    /// Whether more than one process exists, running on a hart or ready.
+    pub fn has_several(&self) -> bool {
+        self.processes.iter().flatten().count() > 1
     }
 
-    pub fn current_index(&self) -> usize {
-        self.current
-    }
-
+    /// The number of the process this hart runs.
+    ///
     /// # Panics
     ///
-    /// If no process was added, or if the current process has exited.
+    /// If this hart runs no process.
+    pub fn current_index(&self) -> usize {
+        self.current[hart::id()].expect("this hart runs a process")
+    }
+
+    /// The process this hart runs.
+    ///
+    /// # Panics
+    ///
+    /// If this hart runs no process.
     pub fn current(&self) -> &Process {
-        self.processes[self.current]
+        self.processes[self.current_index()]
             .as_ref()
             .expect("the current process has not exited")
     }
@@ -84,49 +113,87 @@ impl Scheduler {
     ///
     /// As for `current`.
     pub fn current_mut(&mut self) -> &mut Process {
-        self.processes[self.current]
+        self.processes[self.current_index()]
             .as_mut()
             .expect("the current process has not exited")
     }
 
-    /// Suspends the current process with `frame`, the state its trap interrupted, and makes the
-    /// next process current: `satp` holds its address space and `frame` the state it resumes from.
-    /// When no other process is left, the next one is the current one.
+    /// Suspends this hart's process with `frame`, the state its trap interrupted, and gives the
+    /// hart the next ready process: `satp` holds its address space and `frame` the state it
+    /// resumes from. When none is ready, the hart keeps its process and nothing changes.
     ///
     /// # Panics
     ///
-    /// If no process was added, or if the current process has exited.
+    /// If this hart runs no process.
     pub fn switch(&mut self, frame: &mut TrapFrame) {
+        let Some(next) = self.next_ready(self.current_index()) else {
+            return;
+        };
         self.current_mut().suspend(frame);
-        self.current = self.next_other().unwrap_or(self.current);
+        self.current[hart::id()] = Some(next);
         self.resume_current(frame);
     }
 
-    /// Takes the current process out of the round-robin for good, without saving `frame`, makes
-    /// the next process current as `switch` does, and returns the one that exited: `satp` no
-    /// longer holds its address space, so the caller can free it.
+    /// Takes this hart's process out of the table for good, without saving `frame`, and returns
+    /// it: `satp` no longer holds its address space, so the caller can free it. The hart gets
+    /// the next ready process, as in `switch`, or none when the other processes all run on other
+    /// harts: `satp` then holds the kernel's address space, and `frame` is stale.
     ///
     /// # Errors
     ///
-    /// `NoOtherProcess` if it is the last process. Nothing changed: it is still the current one,
-    /// and `satp` still holds its address space.
+    /// `NoOtherProcess` if it is the only process. Nothing changed: the hart still runs it, and
+    /// `satp` still holds its address space.
     ///
     /// # Panics
     ///
-    /// If the current process has exited while another is left.
-    pub fn exit_current(&mut self, frame: &mut TrapFrame) -> Result<Process, NoOtherProcess> {
-        let next = self.next_other().ok_or(NoOtherProcess)?;
-        let exited = self.processes[self.current]
+    /// If this hart runs no process.
+    pub fn exit_current(
+        &mut self,
+        frame: &mut TrapFrame,
+    ) -> Result<(Process, Next), NoOtherProcess> {
+        if !self.has_several() {
+            return Err(NoOtherProcess);
+        }
+        let current = self.current_index();
+        let exited = self.processes[current]
             .take()
             .expect("the current process has not exited");
-        self.current = next;
-        self.resume_current(frame);
-        Ok(exited)
+        self.current[hart::id()] = self.next_ready(current);
+        let next = match self.current[hart::id()] {
+            Some(_) => {
+                self.resume_current(frame);
+                Next::Resume
+            }
+            None => {
+                // SAFETY: every hart ran in the kernel's address space before its first process,
+                // and every process's space maps what it maps at the same addresses.
+                unsafe { paging::activate(hart::kernel_satp()) };
+                Next::Idle
+            }
+        };
+        Ok((exited, next))
     }
 
-    /// Puts `process` in the current process's slot, under the same number, and makes it
-    /// current: `satp` holds its address space and `frame` the state it starts from. Returns the
-    /// process it replaced, whose address space `satp` no longer holds, so the caller can free it.
+    /// Gives this hart, which runs no process, the first ready one: `satp` holds its address
+    /// space. Returns its number and the state it resumes from, or `None` when none is ready.
+    ///
+    /// # Panics
+    ///
+    /// If this hart runs a process.
+    fn claim_ready(&mut self) -> Option<(usize, TrapFrame)> {
+        let hart = hart::id();
+        assert_eq!(self.current[hart], None, "this hart already runs a process");
+        let index = (0..self.processes.len()).find(|&index| self.is_ready(index))?;
+        self.current[hart] = Some(index);
+        // SAFETY: `add` and `replace_current` guarantee where every process was built from.
+        let frame = unsafe { self.current().resume() };
+        Some((index, frame))
+    }
+
+    /// Puts `process` in the slot of this hart's process, under the same number, and makes it
+    /// the hart's process: `satp` holds its address space and `frame` the state it starts from.
+    /// Returns the process it replaced, whose address space `satp` no longer holds, so the caller
+    /// can free it.
     ///
     /// # Safety
     ///
@@ -134,21 +201,26 @@ impl Scheduler {
     ///
     /// # Panics
     ///
-    /// If no process was added, or if the current process has exited.
+    /// If this hart runs no process.
     pub unsafe fn replace_current(&mut self, process: Process, frame: &mut TrapFrame) -> Process {
-        let replaced = self.processes[self.current]
+        let replaced = self.processes[self.current_index()]
             .replace(process)
             .expect("the current process has not exited");
         self.resume_current(frame);
         replaced
     }
 
-    /// The first slot after the current one, in round-robin order, that holds another process.
-    fn next_other(&self) -> Option<usize> {
+    /// Whether the slot holds a process that no hart runs.
+    fn is_ready(&self, index: usize) -> bool {
+        self.processes[index].is_some() && !self.current.contains(&Some(index))
+    }
+
+    /// The first slot after `index`, in round-robin order, that holds a ready process.
+    fn next_ready(&self, index: usize) -> Option<usize> {
         let count = self.processes.len();
         (1..count)
-            .map(|step| (self.current + step) % count)
-            .find(|&index| self.processes[index].is_some())
+            .map(|step| (index + step) % count)
+            .find(|&next| self.is_ready(next))
     }
 
     fn resume_current(&self, frame: &mut TrapFrame) {
@@ -157,22 +229,44 @@ impl Scheduler {
     }
 }
 
-/// Drops to U-mode in the current process, the first one added. The current stack becomes the
-/// stack of every later trap from U-mode.
+/// Runs processes on this hart for good: takes a ready one and drops to U-mode in it, and
+/// sleeps until the hart's next interrupt while none is ready. The hart's kernel stack is used
+/// again from its top: every frame on it is abandoned, the caller's included.
 ///
 /// # Safety
 ///
-/// `trap::init` must have run and `sstatus.SIE` must be clear.
-///
-/// # Panics
-///
-/// If no process was added.
+/// `trap::init` and `timer::init_hart` must have run on this hart, `sstatus.SIE` must be clear,
+/// `satp` must hold the kernel's address space, and no `SpinLock` guard may be alive on this
+/// hart: none would ever be dropped.
 pub unsafe fn run() -> ! {
-    // The guard is dropped here: none may be alive across `enter_user`, which never returns.
-    // SAFETY: `add` guarantees where the process was built from.
-    let frame = unsafe { SCHEDULER.lock().current().resume() };
-    // SAFETY: the caller guarantees `trap::init` and `sstatus.SIE`, and `Process::new` mapped the
-    // frame's entry point and stack in the space activated above, through `user::load`, which
-    // ends with a `fence.i`.
-    unsafe { trap::enter_user(&frame) }
+    let stack_top = hart::kernel_stack_top(hart::id());
+    // SAFETY: the caller guarantees that nothing on this stack is needed again, and `idle` never
+    // returns.
+    unsafe {
+        asm!(
+            "mv sp, {stack_top}",
+            "call {idle}",
+            stack_top = in(reg) stack_top,
+            idle = sym idle,
+            options(noreturn),
+        )
+    }
+}
+
+extern "C" fn idle() -> ! {
+    loop {
+        // Before the `wfi`: a tick that is pending would end it at once, for ever. And a process
+        // taken below gets a whole turn.
+        timer::arm();
+        // The guard is dropped here: none may be alive across `enter_user`, which never returns.
+        let claimed = SCHEDULER.lock().claim_ready();
+        if let Some((index, frame)) = claimed {
+            println!("hart {} runs process {index}", hart::id());
+            // SAFETY: `run`'s caller guarantees `trap::init` and `sstatus.SIE`, and `claim_ready`
+            // activated the space of the process, whose frame this is, with the `fence.i` of
+            // `Process::resume`.
+            unsafe { trap::enter_user(&frame) }
+        }
+        trap::wait_for_interrupt();
+    }
 }

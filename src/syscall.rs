@@ -5,7 +5,7 @@ use crate::filesystem::{self, FILESYSTEM};
 use crate::page;
 use crate::paging::{AccessError, OutOfMemory};
 use crate::process::Freed;
-use crate::scheduler::SCHEDULER;
+use crate::scheduler::{Next, SCHEDULER};
 use crate::test_device::{self, ExitCode};
 use crate::trap::TrapFrame;
 use crate::uart::{self, println};
@@ -55,8 +55,9 @@ impl From<user::Error> for Error {
 
 /// Runs the system call whose number is in `a7`, with its arguments from `a0`, and puts its
 /// result in `a0`. `yield` and `exit` replace `frame` with the state of the next process, and an
-/// `exec` that succeeds with the first state of the new program.
-pub fn handle(frame: &mut TrapFrame) {
+/// `exec` that succeeds with the first state of the new program. Only `exit` can leave the hart
+/// without a process.
+pub fn handle(frame: &mut TrapFrame) -> Next {
     match frame.a7() {
         abi::WRITE => {
             let result = write(frame.a0(), frame.a1());
@@ -65,10 +66,10 @@ pub fn handle(frame: &mut TrapFrame) {
         abi::YIELD => {
             let mut scheduler = SCHEDULER.lock();
             // Written before the switch, which replaces the frame.
-            return_result(frame, Ok(scheduler.has_other().into()));
+            return_result(frame, Ok(scheduler.has_several().into()));
             scheduler.switch(frame);
         }
-        abi::EXIT => exit(frame),
+        abi::EXIT => return exit(frame),
         abi::EXEC => {
             if let Err(error) = exec(frame) {
                 return_result(frame, Err(error));
@@ -84,6 +85,7 @@ pub fn handle(frame: &mut TrapFrame) {
         }
         _ => return_result(frame, Err(Error::UnknownSystemCall)),
     }
+    Next::Resume
 }
 
 /// Puts `result` in `a0`, and prints the error when there is one.
@@ -158,42 +160,46 @@ fn fork(frame: &TrapFrame) -> Result<usize, Error> {
 }
 
 /// Ends the current process with the status in `a0`, as `end_current` does.
-fn exit(frame: &mut TrapFrame) {
+fn exit(frame: &mut TrapFrame) -> Next {
     println!(
         "process {} exited with status {}",
         SCHEDULER.lock().current_index(),
         frame.a0() as isize
     );
-    end_current(frame);
+    end_current(frame)
 }
 
-/// Ends the current process and frees its memory: `frame` becomes the state of the next one.
-/// The last process is replaced with the shell instead, unless it is the shell or the shell
-/// cannot be loaded: the kernel then powers off without freeing it, since `satp` still holds its
-/// address space.
-pub fn end_current(frame: &mut TrapFrame) {
+/// Ends this hart's process and frees its memory: `frame` becomes the state of the next ready
+/// one, or the hart is left without a process when the others all run on other harts. The last
+/// process is replaced with the shell instead, unless it is the shell or the shell cannot be
+/// loaded: the kernel then powers off without freeing it, since `satp` still holds its address
+/// space.
+pub fn end_current(frame: &mut TrapFrame) -> Next {
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index();
-    let Ok(exited) = scheduler.exit_current(frame) else {
+    let Ok((exited, next)) = scheduler.exit_current(frame) else {
         let is_shell = scheduler.current().is_shell();
         drop(scheduler);
         if !is_shell {
             println!("no process left, starting {SHELL}");
             let Err(error) = replace_program(SHELL.as_bytes(), frame) else {
-                return;
+                return Next::Resume;
             };
             println!("{SHELL}: {error}");
         }
         println!("no process left");
         test_device::power_off(ExitCode::Success);
     };
-    drop(scheduler);
     let freed = exited.free(&mut page::ALLOCATOR.lock());
     println!(
         "process {index} {} every page it took{}",
         verdict(freed),
         shared_suffix(freed)
     );
+    // Not before: a process on another hart that waits for this one to be gone must not print
+    // ahead of this line.
+    drop(scheduler);
+    next
 }
 
 /// Replaces the program of the current process with the one in the file whose name is the `a1`

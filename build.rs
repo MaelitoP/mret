@@ -22,6 +22,7 @@ fn main() {
     let shell = fs::read(programs.join("shell")).unwrap();
     let faults = fs::read(programs.join("faults")).unwrap();
     let fork = fs::read(programs.join("fork")).unwrap();
+    let harts = fs::read(programs.join("harts")).unwrap();
     let truncated = user
         .get(..TRUNCATED_SIZE)
         .expect("the segments of user start on its file's second page");
@@ -33,6 +34,7 @@ fn main() {
         ("truncated", truncated),
         ("faults", &faults),
         ("fork", &fork),
+        ("harts", &harts),
     ]);
 }
 

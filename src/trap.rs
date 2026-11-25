@@ -6,7 +6,7 @@ use crate::hart;
 use crate::page;
 use crate::paging::Access;
 use crate::plic;
-use crate::scheduler;
+use crate::scheduler::{self, Next};
 use crate::syscall;
 use crate::timer;
 use crate::uart::{self, println};
@@ -148,7 +148,7 @@ impl TrapFrame {
 /// the `sret` would overwrite `sepc` and `sstatus.SPP`, and leave `sscratch` pointing at the
 /// trap stack. `frame` must hold the state of user code whose pages are mapped in the active
 /// address space, and a `fence.i` must have run on this hart after the last store to that code
-/// (`user::load` ends with one).
+/// (`Process::resume` runs one).
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter_user(frame: &TrapFrame) -> ! {
     naked_asm!(
@@ -212,7 +212,7 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     let scause = csr_read!("scause");
     let stval = csr_read!("stval");
 
-    match scause {
+    let next = match scause {
         SUPERVISOR_TIMER_INTERRUPT => {
             assert!(
                 csr_read!("sstatus") & SSTATUS_SPP == 0,
@@ -220,32 +220,44 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
             );
             timer::arm();
             scheduler::SCHEDULER.lock().switch(frame);
+            Next::Resume
         }
-        SUPERVISOR_EXTERNAL_INTERRUPT => external_interrupt(),
+        SUPERVISOR_EXTERNAL_INTERRUPT => {
+            external_interrupt();
+            Next::Resume
+        }
         // A U-mode breakpoint panics with the other exceptions: only `ecall` and page faults are
         // handled.
         BREAKPOINT if csr_read!("sstatus") & SSTATUS_SPP != 0 => {
             println!("breakpoint at {:#x}", frame.sepc);
             frame.sepc += instruction_len(frame.sepc);
+            Next::Resume
         }
         USER_ENVIRONMENT_CALL => {
             assert_current_address_space();
             // ecall has no compressed encoding. Advanced before the dispatch: yield, exit and
             // exec replace the frame, and fork copies it.
             frame.sepc += 4;
-            syscall::handle(frame);
+            syscall::handle(frame)
         }
         INSTRUCTION_PAGE_FAULT | LOAD_PAGE_FAULT | STORE_PAGE_FAULT
             if csr_read!("sstatus") & SSTATUS_SPP == 0 =>
         {
             assert_current_address_space();
-            user_page_fault(frame, scause, stval);
+            user_page_fault(frame, scause, stval)
         }
         _ => panic!(
             "unhandled trap: {} (scause {scause:#x}) at sepc {:#x}, stval {stval:#x}",
             describe(scause),
             frame.sepc
         ),
+    };
+    match next {
+        Next::Resume => {}
+        // SAFETY: the trap came from U-mode, so `trap::init` ran and `sstatus.SIE` is clear,
+        // `Scheduler::exit_current` left the kernel's address space in `satp`, and every guard
+        // was dropped with the frames of the functions that returned here.
+        Next::Idle => unsafe { scheduler::run() },
     }
 }
 
@@ -259,8 +271,8 @@ fn assert_current_address_space() {
 
 /// Resolves the page fault `scause` of the current process at `address` when the process may
 /// make that access there, so that the `sret` runs the instruction again. Ends the process
-/// otherwise: `frame` becomes the state of the next one.
-fn user_page_fault(frame: &mut TrapFrame, scause: usize, address: usize) {
+/// otherwise, as `syscall::end_current` does.
+fn user_page_fault(frame: &mut TrapFrame, scause: usize, address: usize) -> Next {
     let access = match scause {
         INSTRUCTION_PAGE_FAULT => Access::Execute,
         LOAD_PAGE_FAULT => Access::Read,
@@ -272,7 +284,9 @@ fn user_page_fault(frame: &mut TrapFrame, scause: usize, address: usize) {
         scheduler
             .current_mut()
             .resolve_fault(&mut page::ALLOCATOR.lock(), address, access);
-    let Err(error) = resolved else { return };
+    let Err(error) = resolved else {
+        return Next::Resume;
+    };
     println!(
         "process {} killed: {} at {address:#x}, sepc {:#x}: {error}",
         scheduler.current_index(),
@@ -280,7 +294,7 @@ fn user_page_fault(frame: &mut TrapFrame, scause: usize, address: usize) {
         frame.sepc
     );
     drop(scheduler);
-    syscall::end_current(frame);
+    syscall::end_current(frame)
 }
 
 /// Waits for an interrupt with `sstatus.SIE` clear, then claims and handles a pending external

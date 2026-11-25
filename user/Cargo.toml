@@ -36,3 +36,8 @@ bench = false
 name = "fork"
 test = false
 bench = false
+
+[[bin]]
+name = "harts"
+test = false
+bench = false

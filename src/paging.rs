@@ -303,9 +303,9 @@ pub struct AddressSpace {
 // tables under `USER_ROOT_INDEX`: `map` asserts that for user mappings, and `empty_sibling`
 // starts every new root with that entry empty, so those tables belong to one space. The shared
 // kernel tables are never written again, and their leaves have A and D set, so the hart does
-// not write them either. `free` only checks the `satp` of the hart it runs on: only hart
-// 0 activates a process's space. Another hart doing so needs a record of where a space is active,
-// or a shootdown, first.
+// not write them either. `free`, `fork` and `resolve_fault` only check or flush the hart they
+// run on: the scheduler lets one hart at a time hold a process's space in `satp`, the hart that
+// runs the process, and nothing else changes or frees the space (see `Scheduler`).
 unsafe impl Send for AddressSpace {}
 
 impl AddressSpace {
@@ -520,8 +520,9 @@ impl AddressSpace {
         if user_entry.is_valid() {
             assert!(user_entry.is_table(), "leaf in a root table");
             // SAFETY: a root starts with this entry empty, so `map` allocated the table
-            // for this space alone, and no translation through it is live on this hart, the only
-            // one: see the assertion above.
+            // for this space alone, and no translation through it is live on this hart, see the
+            // assertion above, nor on another: a hart that held the space flushed when its
+            // `satp` left it.
             freed += unsafe { free_table(pages, user_entry.child(), LEVELS - 2) };
         }
         // SAFETY: the root came from `pages`, `satp` does not hold it, and `self` is consumed.

@@ -6,8 +6,8 @@ use core::fmt;
 
 /// `write(pointer, length)`: prints bytes of the process's memory, returns how many.
 pub const WRITE: usize = 1;
-/// `yield()`: gives the processor to the next process. Returns 1 when another process got it, 0
-/// when the caller is the only one.
+/// `yield()`: gives the processor to the next ready process. Returns 1 while another process
+/// exists, whether or not it got the processor, 0 when the caller is the only one.
 pub const YIELD: usize = 2;
 /// `exit(status)`: ends the process, never returns.
 pub const EXIT: usize = 3;

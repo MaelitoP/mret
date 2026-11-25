@@ -210,6 +210,10 @@ unsafe impl Send for Device {}
 
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
 
+/// Held for a whole `read_sector`: the device has one request, and its interrupt goes to the
+/// hart that holds this. Taken before `DEVICE`, and never by an interrupt handler.
+static REQUEST: SpinLock<()> = SpinLock::new(());
+
 /// # Safety
 ///
 /// `base` must be the address of a VirtIO MMIO slot, accessible at that address.
@@ -239,7 +243,6 @@ pub unsafe fn init(device: &MmioDevice) -> Result<u64, Error> {
         registers.write(STATUS, registers.read(STATUS) | STATUS_FAILED);
     })?;
     let sector_count = capacity(&registers);
-    plic::enable(interrupt);
     *DEVICE.lock() = Some(Device {
         registers,
         interrupt,
@@ -370,11 +373,22 @@ pub fn interrupt_source() -> Option<plic::Source> {
 }
 
 /// Reads one sector into `buffer`, and returns once the device has answered: there is no timeout.
+/// A hart waits here while another hart's read is in flight.
 ///
-/// It waits with `trap::wait_for_interrupt`, so it must be called with `sstatus.SIE`
-/// clear, without holding a `SpinLock` that an interrupt handler takes, and not from
-/// `handle_interrupt`.
+/// It waits with `trap::wait_for_interrupt`, so it must be called without holding a `SpinLock`
+/// that an interrupt handler takes, and not from `handle_interrupt`.
 pub fn read_sector(sector: u64, buffer: &mut [u8; SECTOR_SIZE]) -> Result<(), Error> {
+    let _request = REQUEST.lock();
+    let interrupt = interrupt_source().ok_or(Error::NoDevice)?;
+    // Only this hart may claim the interrupt: if another did, nothing would end this hart's
+    // `wfi`.
+    plic::enable(interrupt);
+    let result = submit_and_wait(sector, buffer);
+    plic::disable(interrupt);
+    result
+}
+
+fn submit_and_wait(sector: u64, buffer: &mut [u8; SECTOR_SIZE]) -> Result<(), Error> {
     DEVICE
         .lock()
         .as_mut()

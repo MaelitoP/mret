@@ -6,6 +6,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::page::PAGE_SIZE;
 use crate::paging;
+use crate::plic;
+use crate::scheduler;
+use crate::timer;
 use crate::trap;
 use crate::uart::println;
 
@@ -60,6 +63,15 @@ pub fn trap_stack_top(hart: usize) -> usize {
     hart_stacks_start(hart) + TRAP_STACK_SIZE
 }
 
+/// The end of the kernel stack of `hart`, which grows down from it.
+///
+/// # Panics
+///
+/// As for `trap_stack_top`.
+pub fn kernel_stack_top(hart: usize) -> usize {
+    hart_stacks_start(hart) + HART_STACKS_SIZE
+}
+
 /// The page under the kernel stack of `hart`, which the kernel's address space leaves unmapped.
 ///
 /// # Panics
@@ -82,6 +94,27 @@ pub fn assert_stacks_reserved() {
     );
 }
 
+/// Records `satp`, the value of the kernel's address space, for the other harts to start in and
+/// for every hart to idle in.
+///
+/// # Safety
+///
+/// The space must be active on this hart, and its tables must never be freed or written again.
+pub unsafe fn publish_kernel_satp(satp: usize) {
+    KERNEL_SATP.store(satp, Ordering::Release);
+}
+
+/// The value `satp` holds on a hart that runs no process.
+///
+/// # Panics
+///
+/// Before `publish_kernel_satp`.
+pub fn kernel_satp() -> usize {
+    let satp = KERNEL_SATP.load(Ordering::Acquire);
+    assert_ne!(satp, 0, "the kernel's address space is not published");
+    satp
+}
+
 /// Releases the harts 1 to `count - 1` that have stacks from `_start`, one at a time, and returns
 /// once each has printed its line: the lines come in the order of the harts. It never returns if
 /// a hart does not come up.
@@ -89,10 +122,9 @@ pub fn assert_stacks_reserved() {
 /// # Safety
 ///
 /// `clint` must be the address of the CLINT's MMIO block, identity-mapped, on a machine with
-/// `count` harts numbered from 0. `satp` must be the value of the kernel's address space, which is
-/// active on this hart and whose tables are never freed or written again.
-pub unsafe fn start_others(count: usize, clint: usize, satp: usize) {
-    KERNEL_SATP.store(satp, Ordering::Release);
+/// `count` harts numbered from 0. `publish_kernel_satp`, `timer::init` and `plic::init` must
+/// have run: a released hart uses all three.
+pub unsafe fn start_others(count: usize, clint: usize) {
     for hart in 1..count.min(MAX_HARTS) {
         let msip = ptr::with_exposed_provenance_mut::<u32>(clint + MSIP_SIZE * hart);
         // SAFETY: the caller guarantees the CLINT and that it has an `msip` for this hart.
@@ -106,7 +138,20 @@ pub unsafe fn start_others(count: usize, clint: usize, satp: usize) {
     }
 }
 
+/// Stops this hart for good.
+pub fn halt() -> ! {
+    // `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and a timer
+    // that is not armed again stays pending.
+    // SAFETY: clearing `sie` only masks interrupts.
+    unsafe { asm!("csrw sie, zero") };
+    loop {
+        // SAFETY: `wfi` only stalls the hart.
+        unsafe { asm!("wfi", options(nomem, nostack)) };
+    }
+}
+
 /// Where `_start` sends every hart but hart 0, in S-mode with paging off, on its own kernel stack.
+/// The hart then runs processes as hart 0 does.
 pub extern "C" fn hart_main() -> ! {
     trap::init();
     let satp = loop {
@@ -115,10 +160,14 @@ pub extern "C" fn hart_main() -> ! {
             satp => break satp,
         }
     };
-    // SAFETY: `start_others` published the kernel's address space, which maps everything the
-    // kernel touches, this hart's stacks included, and is never freed or written again.
+    // SAFETY: hart 0 published the kernel's address space, which maps everything the kernel
+    // touches, this hart's stacks included, and is never freed or written again.
     unsafe { paging::activate(satp) };
     println!("hart {} running in S-mode", id());
+    timer::init_hart();
+    plic::init_hart();
     ONLINE_HARTS.fetch_add(1, Ordering::Release);
-    crate::halt()
+    // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, this hart holds no lock and `satp`
+    // holds the kernel's address space.
+    unsafe { scheduler::run() }
 }

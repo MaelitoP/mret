@@ -3,13 +3,21 @@ use core::cell::UnsafeCell;
 use core::hint;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::hart;
 
 const SSTATUS_SIE: usize = 1 << 1;
 // No hart has this id: `hart::MAX_HARTS` is far below it.
 const UNLOCKED: usize = usize::MAX;
+
+static PANICKING: AtomicBool = AtomicBool::new(false);
+
+/// Makes every later `lock`, on any hart, halt its hart instead of returning. For the panic
+/// handler: the other harts stop at the next lock they take or wait for.
+pub fn enter_panic() {
+    PANICKING.store(true, Ordering::Relaxed);
+}
 
 /// A value that code reaches with interrupts masked, one holder at a time. A hart waits, spinning,
 /// while another hart holds it.
@@ -33,7 +41,7 @@ impl<T> SpinLock<T> {
 
     /// Masks interrupts (`sstatus.SIE`), waits until no other hart holds the lock, and gives
     /// access to the value until the guard is dropped, which restores the previous interrupt
-    /// state.
+    /// state. Once a hart has panicked (`enter_panic`), it halts this hart instead.
     ///
     /// # Panics
     ///
@@ -45,13 +53,19 @@ impl<T> SpinLock<T> {
         // SAFETY: clearing `sstatus.SIE` only masks interrupts.
         unsafe { asm!("csrrci {}, sstatus, {sie}", out(reg) sstatus, sie = const SSTATUS_SIE) };
         let this_hart = hart::id();
-        while let Err(owner) = self.owner.compare_exchange_weak(
-            UNLOCKED,
-            this_hart,
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        ) {
-            assert_ne!(owner, this_hart, "lock is already held by this hart");
+        loop {
+            if PANICKING.load(Ordering::Relaxed) {
+                hart::halt();
+            }
+            match self.owner.compare_exchange_weak(
+                UNLOCKED,
+                this_hart,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(owner) => assert_ne!(owner, this_hart, "lock is already held by this hart"),
+            }
             hint::spin_loop();
         }
         SpinLockGuard {

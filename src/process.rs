@@ -1,3 +1,5 @@
+use core::arch::asm;
+
 use crate::filesystem::File;
 use crate::page;
 use crate::paging::{Access, AccessError, AddressSpace, KernelSpace, OutOfMemory};
@@ -207,7 +209,8 @@ impl Process {
         self.frame = *frame;
     }
 
-    /// Switches to this process's address space and returns the frame U-mode resumes from.
+    /// Switches to this process's address space and returns the frame U-mode resumes from. The
+    /// hart may then execute the process's code, whichever hart loaded it.
     ///
     /// # Safety
     ///
@@ -217,8 +220,13 @@ impl Process {
     pub unsafe fn resume(&self) -> TrapFrame {
         // SAFETY: the caller guarantees that this space holds every mapping of the kernel's at
         // the same addresses. Its user mappings only change afterwards, in `resolve_fault`
-        // and `fork`, which run the `sfence.vma`, and `free` refuses the space `satp` holds.
+        // and `fork`, which run on the hart whose `satp` holds the space and run the
+        // `sfence.vma`, and `free` refuses the space `satp` holds.
         unsafe { self.address_space.activate() };
+        // Another hart may have loaded the program, or run it last: this hart's instruction
+        // fetches only see that hart's stores after a `fence.i` of its own.
+        // SAFETY: `fence.i` only orders this hart's instruction fetches after earlier stores.
+        unsafe { asm!("fence.i", options(nostack)) };
         self.frame
     }
 }

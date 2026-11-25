@@ -25,7 +25,6 @@ mod virtio_block;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::arch::asm;
 use core::ops::Range;
 use core::panic::PanicInfo;
 use device_tree::{DeviceTree, MmioDevice};
@@ -140,6 +139,14 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     // The heap and `virtio_block::init` lock `page::ALLOCATOR` themselves.
     drop(pages);
     println!("paging on (Sv39, identity-mapped)");
+    timer::init(platform.timebase_frequency);
+    // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
+    unsafe { plic::init(platform.plic.start) };
+    plic::init_hart();
+    // After the two stores above: a hart that reads this value has them too.
+    // SAFETY: `kernel_space` is active, and it lives as long as `kmain`, which never returns: its
+    // tables are never freed.
+    unsafe { hart::publish_kernel_satp(kernel_space.satp()) };
     if platform.hart_count > hart::MAX_HARTS {
         println!(
             "{} harts, of which only {} have stacks",
@@ -149,19 +156,15 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     }
     match &platform.clint {
         // SAFETY: the device tree describes this machine and numbers its harts `0..hart_count`,
-        // as QEMU virt does, `kernel_space` maps the CLINT and is active, and it lives as long as
-        // `kmain`, which never returns.
-        Some(clint) => unsafe {
-            hart::start_others(platform.hart_count, clint.start, kernel_space.satp())
-        },
+        // as QEMU virt does, `kernel_space` maps the CLINT, and the kernel's address space, the
+        // timer's frequency and the PLIC's address were recorded above.
+        Some(clint) => unsafe { hart::start_others(platform.hart_count, clint.start) },
         None if platform.hart_count > 1 => {
             println!("no sifive,clint0: the other harts stay parked")
         }
         None => {}
     }
     demonstrate_heap();
-    // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
-    unsafe { plic::init(platform.plic.start) };
     let filesystem = mount_disk(platform.block_device.as_ref());
     *filesystem::FILESYSTEM.lock() = filesystem;
     let created = match filesystem {
@@ -174,8 +177,10 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
         println!("no program to run");
         test_device::power_off(test_device::ExitCode::Success);
     }
-    timer::init(platform.timebase_frequency);
-    // SAFETY: `trap::init` ran and `sstatus.SIE` was never set.
+    timer::init_hart();
+    // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, no guard is alive, `satp` holds the
+    // kernel's address space, and nothing in this frame is used again: `kernel_space` has no
+    // destructor, and its tables stay.
     unsafe { scheduler::run() }
 }
 
@@ -319,17 +324,10 @@ fn demonstrate_filesystem(filesystem: &Filesystem) -> Result<(), filesystem::Err
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     trap::disable_interrupts();
-    // wfi wakes on any interrupt enabled in sie even with SIE clear, and the timer stays pending forever.
-    unsafe { asm!("csrw sie, zero") };
+    lock::enter_panic();
     uart::print_from_panic(format_args!("{info}\n"));
     if cfg!(feature = "boot-test") {
         test_device::power_off(test_device::ExitCode::Failure);
     }
-    halt()
-}
-
-fn halt() -> ! {
-    loop {
-        unsafe { asm!("wfi", options(nomem, nostack)) };
-    }
+    hart::halt()
 }

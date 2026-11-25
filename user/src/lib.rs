@@ -81,8 +81,8 @@ pub fn read(buffer: &mut [u8]) -> Result<usize, Error> {
     })
 }
 
-/// Gives the processor to the next process, and returns whether there was one: `false` when this
-/// process is the only one.
+/// Gives the processor to the next ready process, and returns whether another process exists,
+/// which may be running on another hart: `false` when this process is the only one.
 pub fn yield_now() -> bool {
     // SAFETY: `yield` touches no memory of the process.
     unsafe { system_call(abi::YIELD, [0, 0]) != 0 }
