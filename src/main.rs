@@ -37,6 +37,7 @@ const MIB: usize = 1 << 20;
 const FIRST_PROGRAM: &str = "user";
 // One process per entry, which writes it.
 const PROCESS_TEXTS: [&str; 2] = ["hello from process 0\n", "hello from process 1\n"];
+const _: () = assert!(PROCESS_TEXTS.len() <= scheduler::MAX_PROCESSES);
 
 unsafe extern "C" {
     static _text_start: [u8; 0];
@@ -155,7 +156,7 @@ fn demonstrate_pages(pages: &mut page::Allocator) {
     unsafe { pages.free(first) };
     let reused = pages.alloc().expect("free RAM is not empty");
     assert_eq!(reused, first, "freed page was not reused");
-    // SAFETY: `reused` comes from `alloc`, and `free` left the list link in its first word.
+    // SAFETY: `reused` comes from `alloc`, and `free` left the list's link in its first word, through `push`.
     let first_word = unsafe { reused.cast::<usize>().read() };
     assert_eq!(first_word, 0, "reused page was not zeroed");
     println!("freed {first:p}, next allocation reuses {reused:p}");
@@ -174,8 +175,6 @@ fn create_processes(
 ) -> Result<(), user::Error> {
     let program = filesystem.find(FIRST_PROGRAM.as_bytes())?;
     for (index, text) in PROCESS_TEXTS.iter().enumerate() {
-        // The guard is dropped here: the scheduler's table grows on the heap, which locks
-        // `page::ALLOCATOR` to refill.
         let process = Process::new(
             kernel_space,
             &mut page::ALLOCATOR.lock(),

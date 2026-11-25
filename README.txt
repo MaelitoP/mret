@@ -15,26 +15,27 @@ The kernel prints:
     mret: kernel running in S-mode on hart 0
     device tree at 0x87e00000: RAM 0x80000000..0x88000000 (128 MiB), timebase 10000000 Hz
     uart at 0x10000000, plic at 0xc000000, test device at 0x100000
-    allocated pages at 0x80039000 and 0x8003a000
-    freed 0x80039000, next allocation reuses 0x80039000
+    allocated pages at 0x80044000 and 0x80045000
+    freed 0x80044000, next allocation reuses 0x80044000
     paging on (Sv39, identity-mapped)
-    boxed 42 at 0x80081000
-    freed the box, next box reuses 0x80081000
-    vector of 100 squares at 0x80087000, sum 328350
+    boxed 42 at 0x8008c000
+    freed the box, next box reuses 0x8008c000
+    vector of 100 squares at 0x80092000, sum 328350
     a request above one page fails
     virtio block device at 0x10008000: interrupt source 8, 256 sectors
-    filesystem: 6 files
+    filesystem: 7 files
     file hello.txt
     file user
     file second
     file shell
     file truncated
     file faults
+    file fork
     hello.txt: 20 bytes: hello from the disk
     missing: file not found
     refused sector 256: sector 256 is outside the disk
-    created process 0 from the file user: satp 0x800000000008008b
-    created process 1 from the file user: satp 0x8000000000080095
+    created process 0 from the file user: satp 0x8000000000080096
+    created process 1 from the file user: satp 0x800000000008009f
     hello from process 0
     hello from process 1
     hello from process 0
@@ -88,14 +89,24 @@ At the prompt, type the name of a program on the disk and press Enter. The kerne
     process 1: system call 4 failed: file not found
     touched its stack below the first page
     touched the lowest page of its stack
-    process 1 killed: store page fault at 0x7ffeefff, sepc 0x400004f2: bad address
+    process 1 killed: store page fault at 0x7ffeefff, sepc 0x400004b0: bad address
+    no process left, starting shell
+    process 1 replaced its program and returned every page of the old one
+    > fork
+    process 1 replaced its program and returned every page of the old one
+    process 1 forked process 0
+    child wrote 2 and reads 2
+    process 0 killed: store page fault at 0x40000120, sepc 0x40000244: bad address
+    process 0 returned every page it took but the ones still shared
+    parent still reads 1
+    process 1 exited with status 0
     no process left, starting shell
     process 1 replaced its program and returned every page of the old one
     > exit
     process 1 exited with status 0
     no process left
 
-The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. QEMU runs with a small disk image, which the build writes, attached as a VirtIO block device: the kernel finds it in the device tree and reads it sector by sector through the device's queue and its interrupt. The image holds a small read-only filesystem with six files: a text, four programs and a copy of the first program cut short. The kernel mounts it, lists the files, reads the text by name, reports a name that is not there, and refuses to read a sector past the end of the disk. The programs are separate executables (the user crate), built with the kernel and written to the disk as ELF files: the kernel image holds none of them. After that come two processes, each in its own address space, that run the first program, which the kernel loads from the disk and checks before it maps anything. They ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist, asks the kernel to replace its program with a file that does not exist, with a name longer than any file's, with the text, with the program cut short, and with a name it cannot read, and asks it to read the console into memory it may not write (its own code, a range that runs past its stack): the kernel refuses all eleven and says so, and the process checks that it got the errors. Then it asks for the second program, and the kernel loads that file into a new address space, switches the process to it and frees the old one: the line the second program prints comes from code that was only ever on the disk. When a process other than the last exits, the kernel frees its pages and page tables and checks that the allocator got back as many pages as the process took. When the last process exits, the kernel runs another program in its place, a shell. What is typed reaches the kernel through the UART's interrupt and waits in a buffer until a process reads it with a system call; the shell echoes it, handles Backspace, and at Enter asks the kernel to replace it with the program of that name, or says why it cannot. When that program exits the kernel runs the shell again. A process does not get all its memory at once: the kernel maps the pages its file fills and one page of stack, and allocates the rest of its stack and of its zeroed data page by page, when the program first touches them and the processor raises a page fault. A page fault at an address that is not the program's, or for an access the program may not make there, ends the process instead, with a line that says where, and the kernel goes on: the faults program shows both, growing its stack down to its last page, then writing one byte lower. The shell's exit command ends it, and the kernel then powers QEMU off. Without a disk, or with a disk that holds no filesystem, the kernel has no program to run: it says so and powers off.
+The page and heap addresses, and the root tables in satp, depend on the size of the kernel image. QEMU runs with a small disk image, which the build writes, attached as a VirtIO block device: the kernel finds it in the device tree and reads it sector by sector through the device's queue and its interrupt. The image holds a small read-only filesystem with seven files: a text, five programs and a copy of the first program cut short. The kernel mounts it, lists the files, reads the text by name, reports a name that is not there, and refuses to read a sector past the end of the disk. The programs are separate executables (the user crate), built with the kernel and written to the disk as ELF files: the kernel image holds none of them. After that come two processes, each in its own address space, that run the first program, which the kernel loads from the disk and checks before it maps anything. They ask the kernel for services through system calls. Each one writes its text, then yields the processor to the other, twice. Then each tries to write from memory it does not own (a range running past its stack, the kernel image, an address outside the valid range that would otherwise reach its own stack) and to make a system call that does not exist, asks the kernel to replace its program with a file that does not exist, with a name longer than any file's, with the text, with the program cut short, and with a name it cannot read, and asks it to read the console into memory it may not write (its own code, a range that runs past its stack): the kernel refuses all eleven and says so, and the process checks that it got the errors. Then it asks for the second program, and the kernel loads that file into a new address space, switches the process to it and frees the old one: the line the second program prints comes from code that was only ever on the disk. When a process other than the last exits, the kernel frees its pages and page tables, checks that it gave up as many pages as the process had counted, and says whether they all went back to the allocator or some still have another owner. When the last process exits, the kernel runs another program in its place, a shell. What is typed reaches the kernel through the UART's interrupt and waits in a buffer until a process reads it with a system call; the shell echoes it, handles Backspace, and at Enter asks the kernel to replace it with the program of that name, or says why it cannot. When that program exits the kernel runs the shell again. A process does not get all its memory at once: the kernel maps the pages its file fills and one page of stack, and allocates the rest of its stack and of its zeroed data page by page, when the program first touches them and the processor raises a page fault. A page fault at an address that is not the program's, or for an access the program may not make there, ends the process instead, with a line that says where, and the kernel goes on: the faults program shows both, growing its stack down to its last page, then writing one byte lower. A process can also create another with the fork system call: the child runs the same program from the same point, and the two share every page they have, the writable ones until one of them writes to it, at which point the kernel gives the writer its own copy. The kernel counts the owners of each page, and a page goes back to the allocator when its last owner gives it up. The fork program shows it: the child changes a value and reads its change, then writes to its own code and is ended, while the parent, which waited, still reads the old value. The shell's exit command ends it, and the kernel then powers QEMU off. Without a disk, or with a disk that holds no filesystem, the kernel has no program to run: it says so and powers off.
 
 To stop QEMU without the shell, press Ctrl-A, then X. QEMU uses a whole processor core while the shell waits at its prompt: a process cannot sleep yet, so the shell keeps asking for input.
 

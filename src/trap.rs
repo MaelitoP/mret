@@ -190,7 +190,7 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
         USER_ENVIRONMENT_CALL => {
             assert_current_address_space();
             // ecall has no compressed encoding. Advanced before the dispatch: yield, exit and
-            // exec replace the frame.
+            // exec replace the frame, and fork copies it.
             frame.sepc += 4;
             syscall::handle(frame);
         }

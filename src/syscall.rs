@@ -3,7 +3,8 @@ use mretfs::NAME_SIZE;
 
 use crate::filesystem::{self, FILESYSTEM};
 use crate::page;
-use crate::paging::AccessError;
+use crate::paging::{AccessError, OutOfMemory};
+use crate::process::Freed;
 use crate::scheduler::SCHEDULER;
 use crate::test_device::{self, ExitCode};
 use crate::trap::TrapFrame;
@@ -20,6 +21,12 @@ impl From<AccessError> for Error {
             AccessError::BadAddress => Self::BadAddress,
             AccessError::OutOfMemory => Self::OutOfMemory,
         }
+    }
+}
+
+impl From<OutOfMemory> for Error {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
     }
 }
 
@@ -56,8 +63,10 @@ pub fn handle(frame: &mut TrapFrame) {
             return_result(frame, result);
         }
         abi::YIELD => {
-            return_result(frame, Ok(0));
-            SCHEDULER.lock().switch(frame);
+            let mut scheduler = SCHEDULER.lock();
+            // Written before the switch, which replaces the frame.
+            return_result(frame, Ok(scheduler.has_other().into()));
+            scheduler.switch(frame);
         }
         abi::EXIT => exit(frame),
         abi::EXEC => {
@@ -67,6 +76,10 @@ pub fn handle(frame: &mut TrapFrame) {
         }
         abi::READ => {
             let result = read(frame.a0(), frame.a1());
+            return_result(frame, result);
+        }
+        abi::FORK => {
+            let result = fork(frame);
             return_result(frame, result);
         }
         _ => return_result(frame, Err(Error::UnknownSystemCall)),
@@ -104,7 +117,8 @@ fn write(pointer: usize, length: usize) -> Result<usize, Error> {
 
 /// Moves bytes received on the console to user address `pointer`, at most `length` and at most
 /// `READ_BUFFER_SIZE` of them, and returns how many: 0 when none has arrived, since it never
-/// waits. Every page of the range is mapped first, so a call that fails takes no byte.
+/// waits. Every page of the range is mapped first, with a copy for one shared since a `fork`,
+/// so a call that fails takes no byte.
 fn read(pointer: usize, length: usize) -> Result<usize, Error> {
     let mut buffer = [0; READ_BUFFER_SIZE];
     let bytes = &mut buffer[..length.min(READ_BUFFER_SIZE)];
@@ -115,6 +129,32 @@ fn read(pointer: usize, length: usize) -> Result<usize, Error> {
     let count = uart::read_input(bytes);
     process.write_user(&mut pages, pointer, &bytes[..count])?;
     Ok(count)
+}
+
+/// Creates a process that runs the current one's program from the state in `frame`, with a copy
+/// of its memory (`Process::fork`), and returns its number plus one: the new process finds 0 in
+/// `a0` when its turn comes. The current process keeps the processor.
+///
+/// # Errors
+///
+/// `TooManyProcesses` if the scheduler's table is full, checked before anything is built, and
+/// `OutOfMemory` if no page is left for the new process's page tables.
+fn fork(frame: &TrapFrame) -> Result<usize, Error> {
+    let mut scheduler = SCHEDULER.lock();
+    if scheduler.is_full() {
+        return Err(Error::TooManyProcesses);
+    }
+    let child = scheduler
+        .current_mut()
+        .fork(&mut page::ALLOCATOR.lock(), frame)?;
+    // SAFETY: `fork` built it from the current process, which `add` or `replace_current`
+    // vouches for.
+    let child_number = unsafe { scheduler.add(child) };
+    println!(
+        "process {} forked process {child_number}",
+        scheduler.current_index()
+    );
+    Ok(child_number + 1)
 }
 
 /// Ends the current process with the status in `a0`, as `end_current` does.
@@ -148,8 +188,12 @@ pub fn end_current(frame: &mut TrapFrame) {
         test_device::power_off(ExitCode::Success);
     };
     drop(scheduler);
-    let returned = exited.free(&mut page::ALLOCATOR.lock());
-    println!("process {index} {} every page it took", verdict(returned));
+    let freed = exited.free(&mut page::ALLOCATOR.lock());
+    println!(
+        "process {index} {} every page it took{}",
+        verdict(freed),
+        shared_suffix(freed)
+    );
 }
 
 /// Replaces the program of the current process with the one in the file whose name is the `a1`
@@ -192,18 +236,25 @@ fn replace_program(name: &[u8], frame: &mut TrapFrame) -> Result<(), Error> {
     // `replace_current` vouches for.
     let replaced = unsafe { scheduler.replace_current(replacement, frame) };
     drop(scheduler);
-    let returned = replaced.free(&mut page::ALLOCATOR.lock());
+    let freed = replaced.free(&mut page::ALLOCATOR.lock());
     println!(
-        "process {index} replaced its program and {} every page of the old one",
-        verdict(returned)
+        "process {index} replaced its program and {} every page of the old one{}",
+        verdict(freed),
+        shared_suffix(freed)
     );
     Ok(())
 }
 
-fn verdict(returned: bool) -> &'static str {
-    if returned {
-        "returned"
-    } else {
-        "did not return"
+fn verdict(freed: Freed) -> &'static str {
+    match freed {
+        Freed::All | Freed::AllButShared => "returned",
+        Freed::Miscounted => "did not return",
+    }
+}
+
+fn shared_suffix(freed: Freed) -> &'static str {
+    match freed {
+        Freed::All | Freed::Miscounted => "",
+        Freed::AllButShared => " but the ones still shared",
     }
 }

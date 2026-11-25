@@ -1,8 +1,20 @@
 use crate::filesystem::File;
 use crate::page;
-use crate::paging::{Access, AccessError, AddressSpace, KernelSpace};
+use crate::paging::{Access, AccessError, AddressSpace, KernelSpace, OutOfMemory};
 use crate::trap::TrapFrame;
 use crate::user;
+
+/// What `Process::free` found of the pages the process owned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freed {
+    /// It gave up as many pages as it counted, and all are back in the allocator.
+    All,
+    /// It gave up as many pages as it counted, and fewer went back to the allocator: the others
+    /// still have an owner, a process it shares them with since a `fork`.
+    AllButShared,
+    /// It gave up fewer or more pages than its address space counted.
+    Miscounted,
+}
 
 /// A user program, the address space it runs in, and its state while it is not running.
 pub struct Process {
@@ -56,6 +68,29 @@ impl Process {
         })
     }
 
+    /// Builds the child of a `fork`: a process that runs the same program in a copy of this
+    /// one's address space, which shares its pages until one of the two writes
+    /// (`AddressSpace::fork`), and that resumes from `frame`, the state of this process at its
+    /// system call, with 0 in `a0`.
+    ///
+    /// # Errors
+    ///
+    /// As for `AddressSpace::fork`.
+    pub fn fork(
+        &mut self,
+        pages: &mut page::Allocator,
+        frame: &TrapFrame,
+    ) -> Result<Self, OutOfMemory> {
+        let address_space = self.address_space.fork(pages)?;
+        let mut frame = *frame;
+        frame.set_a0(0);
+        Ok(Self {
+            address_space,
+            frame,
+            is_shell: self.is_shell,
+        })
+    }
+
     /// `free_before` is the count of free pages before `address_space` took its root.
     fn load(
         mut address_space: AddressSpace,
@@ -78,18 +113,25 @@ impl Process {
         }
     }
 
-    /// Returns the process's pages and page tables to `pages`, and whether `pages` got back as
-    /// many pages as its address space took, at its creation and since.
+    /// Gives up the process's pages and page tables, which go back to `pages` unless another
+    /// process still shares them, and says whether it gave up as many as its address space
+    /// counted, and whether they all went back.
     ///
     /// # Panics
     ///
     /// If `satp` holds this process's address space.
     #[must_use]
-    pub fn free(self, pages: &mut page::Allocator) -> bool {
+    pub fn free(self, pages: &mut page::Allocator) -> Freed {
         let free_before = pages.free_count();
         let page_count = self.address_space.page_count();
-        self.address_space.free(pages);
-        pages.free_count() - free_before == page_count
+        let freed = self.address_space.free(pages);
+        if freed != page_count {
+            Freed::Miscounted
+        } else if pages.free_count() - free_before == freed {
+            Freed::All
+        } else {
+            Freed::AllButShared
+        }
     }
 
     /// The value `satp` holds while this process runs.
@@ -171,11 +213,11 @@ impl Process {
     ///
     /// The process must have been built by `new` from the kernel's address space
     /// (`KernelSpace::new`), which must be the one the kernel was running in when it entered the
-    /// first process, or by `replacement` from a process that meets this requirement.
+    /// first process, or by `replacement` or `fork` from a process that meets this requirement.
     pub unsafe fn resume(&self) -> TrapFrame {
         // SAFETY: the caller guarantees that this space holds every mapping of the kernel's at
-        // the same addresses. It only gains user mappings afterwards, in `resolve_fault`, which
-        // runs the `sfence.vma`, and `free` refuses the space `satp` holds.
+        // the same addresses. Its user mappings only change afterwards, in `resolve_fault`
+        // and `fork`, which run the `sfence.vma`, and `free` refuses the space `satp` holds.
         unsafe { self.address_space.activate() };
         self.frame
     }

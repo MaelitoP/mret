@@ -9,13 +9,14 @@ freed the box, next box reuses 0x?
 vector of 100 squares at 0x?, sum 328350
 a request above one page fails
 virtio block device at 0x?: interrupt source 8, 256 sectors
-filesystem: 6 files
+filesystem: 7 files
 file hello.txt
 file user
 file second
 file shell
 file truncated
 file faults
+file fork
 hello.txt: 20 bytes: hello from the disk
 missing: file not found
 refused sector 256: sector 256 is outside the disk
@@ -72,6 +73,16 @@ process 1: system call 4 failed: file not found
 touched its stack below the first page
 touched the lowest page of its stack
 process 1 killed: store page fault at 0x?, sepc 0x?: bad address
+no process left, starting shell
+process 1 replaced its program and returned every page of the old one
+> fork
+process 1 replaced its program and returned every page of the old one
+process 1 forked process 0
+child wrote 2 and reads 2
+process 0 killed: store page fault at 0x?, sepc 0x?: bad address
+process 0 returned every page it took but the ones still shared
+parent still reads 1
+process 1 exited with status 0
 no process left, starting shell
 process 1 replaced its program and returned every page of the old one
 > exit

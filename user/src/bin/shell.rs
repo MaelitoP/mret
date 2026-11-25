@@ -2,7 +2,7 @@
 #![no_main]
 
 use mretfs::NAME_SIZE;
-use user::{exec, exit, read, write, yield_now};
+use user::{exec, exit, print, read, yield_now};
 
 const PROMPT: &[u8] = b"> ";
 const EXIT_COMMAND: &[u8] = b"exit";
@@ -33,18 +33,14 @@ extern "C" fn _start() -> ! {
     }
 }
 
-fn print(bytes: &[u8]) {
-    if write(bytes) != Ok(bytes.len()) {
-        exit(CONSOLE_FAILED);
-    }
-}
-
 /// Waits for a byte from the console by yielding until one has arrived.
 fn read_byte() -> u8 {
     let mut byte = [0];
     loop {
         match read(&mut byte) {
-            Ok(0) => yield_now(),
+            Ok(0) => {
+                yield_now();
+            }
             Ok(_) => return byte[0],
             Err(_) => exit(CONSOLE_FAILED),
         }

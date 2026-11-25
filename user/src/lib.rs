@@ -45,7 +45,8 @@ fn decode_result(value: isize) -> Result<usize, Error> {
 ///
 /// # Errors
 ///
-/// `BadAddress`, which a slice cannot cause.
+/// `BadAddress`, which a slice cannot cause, and `OutOfMemory` if `bytes` is on a page not touched
+/// yet and no page is left.
 pub fn write(bytes: &[u8]) -> Result<usize, Error> {
     // SAFETY: `write` only reads the process's memory.
     decode_result(unsafe {
@@ -56,12 +57,20 @@ pub fn write(bytes: &[u8]) -> Result<usize, Error> {
     })
 }
 
+/// Prints `bytes` on the console, and exits with status 1 if they were not all printed.
+pub fn print(bytes: &[u8]) {
+    if write(bytes) != Ok(bytes.len()) {
+        exit(1);
+    }
+}
+
 /// Moves bytes received on the console to the start of `buffer` and returns how many: 0 when none
 /// has arrived yet. It never waits.
 ///
 /// # Errors
 ///
-/// `BadAddress`, which a slice cannot cause.
+/// `BadAddress`, which a slice cannot cause, and `OutOfMemory` if `buffer` is on a page not
+/// touched yet, or shared since a `fork`, and no page is left.
 pub fn read(buffer: &mut [u8]) -> Result<usize, Error> {
     // SAFETY: the kernel writes inside `buffer`, which is borrowed exclusively.
     decode_result(unsafe {
@@ -72,10 +81,35 @@ pub fn read(buffer: &mut [u8]) -> Result<usize, Error> {
     })
 }
 
-/// Gives the processor to the next process.
-pub fn yield_now() {
+/// Gives the processor to the next process, and returns whether there was one: `false` when this
+/// process is the only one.
+pub fn yield_now() -> bool {
     // SAFETY: `yield` touches no memory of the process.
-    unsafe { system_call(abi::YIELD, [0, 0]) };
+    unsafe { system_call(abi::YIELD, [0, 0]) != 0 }
+}
+
+/// Which of the two processes a `fork` returned in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fork {
+    /// The process that called `fork`, with the number of the one it created.
+    Parent { child: usize },
+    /// The process `fork` created.
+    Child,
+}
+
+/// Creates a process that runs this program from this point, with a copy of this process's
+/// memory: what either writes from now on, the other does not see.
+///
+/// # Errors
+///
+/// `TooManyProcesses` if the kernel's table is full, `OutOfMemory` if no page is left for the new
+/// process's page tables.
+pub fn fork() -> Result<Fork, Error> {
+    // SAFETY: `fork` leaves this process's memory as it is, and gives the new one its copy.
+    let result = decode_result(unsafe { system_call(abi::FORK, [0, 0]) })?;
+    Ok(result
+        .checked_sub(1)
+        .map_or(Fork::Child, |child| Fork::Parent { child }))
 }
 
 /// Replaces this program with the one in the file `name`. Only returns when it fails, with the

@@ -4,7 +4,7 @@
 use core::hint::black_box;
 
 use abi::Error;
-use user::{exit, system_call, write};
+use user::{exit, print, system_call};
 
 const PAGE_SIZE: usize = 4096;
 // Must match `STACK_PAGE_COUNT` in the kernel's src/user.rs.
@@ -12,12 +12,6 @@ const STACK_PAGE_COUNT: usize = 16;
 const ARRAY_PAGE_COUNT: usize = 3;
 const GREW: &[u8] = b"touched its stack below the first page\n";
 const LOWEST: &[u8] = b"touched the lowest page of its stack\n";
-
-fn print(text: &[u8]) {
-    if write(text) != Ok(text.len()) {
-        exit(1);
-    }
-}
 
 /// Enters with the top of its stack in `stack_top`: started by `exec`, its text is empty and
 /// sits there. Shows the pages of its stack that the kernel allocates at their first touch, then

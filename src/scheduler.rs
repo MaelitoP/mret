@@ -1,5 +1,3 @@
-use alloc::vec::Vec;
-
 use crate::lock::InterruptLock;
 use crate::process::Process;
 use crate::trap::{self, TrapFrame};
@@ -7,15 +5,22 @@ use crate::trap::{self, TrapFrame};
 /// Empty until `kmain` adds the processes.
 pub static SCHEDULER: InterruptLock<Scheduler> = InterruptLock::new(Scheduler::new());
 
-/// The processes, and which one U-mode runs. They take turns in the order they were added. A
-/// process's index in the table is its number, and stays its number after it exits: its slot is
-/// then `None`.
+/// How many processes can exist at once.
+pub const MAX_PROCESSES: usize = 8;
+
+// `page::Allocator` counts the owners of a page, at most one per process, in a byte.
+const _: () = assert!(MAX_PROCESSES <= u8::MAX as usize);
+
+/// The processes, and which one U-mode runs. They take turns in the order of their slots. A
+/// process's index in the table is its number, and stays its number until it exits: its slot is
+/// then `None`, and the next process added takes the first such slot.
 ///
 /// Every process was built by `Process::new` from the space `KernelSpace::new` returned,
-/// the one the kernel ran in before the first process, or by `Process::replacement` from such a
-/// process: `add` and `replace_current` require it, `switch` and `run` rely on it.
+/// the one the kernel ran in before the first process, or by `Process::replacement` or
+/// `Process::fork` from such a process: `add` and `replace_current` require it, `switch` and `run`
+/// rely on it.
 pub struct Scheduler {
-    processes: Vec<Option<Process>>,
+    processes: [Option<Process>; MAX_PROCESSES],
     current: usize,
 }
 
@@ -25,22 +30,41 @@ pub struct NoOtherProcess;
 impl Scheduler {
     const fn new() -> Self {
         Self {
-            processes: Vec::new(),
+            processes: [const { None }; MAX_PROCESSES],
             current: 0,
         }
     }
 
+    /// Whether `add` would panic: no slot is empty.
+    pub fn is_full(&self) -> bool {
+        self.processes.iter().all(Option::is_some)
+    }
+
+    /// Puts `process` in the first empty slot and returns its number.
+    ///
     /// # Safety
     ///
     /// `process` must have been built by `Process::new` from the kernel's address space
-    /// (`KernelSpace::new`), or by `Process::replacement` from a process that meets this requirement.
+    /// (`KernelSpace::new`), or by `Process::replacement` or `Process::fork` from a process that
+    /// meets this requirement.
     ///
     /// # Panics
     ///
-    /// If the table cannot grow: it holds at most 8 processes while the heap serves at most one
-    /// page.
-    pub unsafe fn add(&mut self, process: Process) {
-        self.processes.push(Some(process));
+    /// If the table `is_full`. The caller makes sure it is not: a process must be given to
+    /// `Process::free`, not dropped.
+    pub unsafe fn add(&mut self, process: Process) -> usize {
+        let index = self
+            .processes
+            .iter()
+            .position(Option::is_none)
+            .expect("the caller made sure the table is not full");
+        self.processes[index] = Some(process);
+        index
+    }
+
+    /// Whether another process than the current one exists.
+    pub fn has_other(&self) -> bool {
+        self.next_other().is_some()
     }
 
     pub fn current_index(&self) -> usize {

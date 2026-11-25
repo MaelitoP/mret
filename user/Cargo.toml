@@ -31,3 +31,8 @@ bench = false
 name = "faults"
 test = false
 bench = false
+
+[[bin]]
+name = "fork"
+test = false
+bench = false
