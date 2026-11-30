@@ -10,6 +10,7 @@ const PMPADDR_ALL: usize = (1 << 54) - 1;
 const PMPCFG_TOR_RWX: usize = 1 << 3 | 0b111;
 
 const MEDELEG_ALL: usize = 0xffff;
+const MIDELEG_SSI: usize = 1 << 1;
 const MIDELEG_STI: usize = 1 << 5;
 const MIDELEG_SEI: usize = 1 << 9;
 const MCOUNTEREN_TM: usize = 1 << 1;
@@ -94,7 +95,7 @@ unsafe extern "C" fn _start() -> ! {
         pmpaddr_all = const PMPADDR_ALL,
         pmpcfg_tor_rwx = const PMPCFG_TOR_RWX,
         medeleg_all = const MEDELEG_ALL,
-        mideleg = const MIDELEG_STI | MIDELEG_SEI,
+        mideleg = const MIDELEG_SSI | MIDELEG_STI | MIDELEG_SEI,
         mcounteren_tm = const MCOUNTEREN_TM,
         menvcfg_stce = const MENVCFG_STCE,
         kmain = sym crate::kmain,

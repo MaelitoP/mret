@@ -120,15 +120,15 @@ Every hart starts in the same code at the same time, since no firmware holds any
     hart 2 running in S-mode
     hart 3 running in S-mode
 
-From then on every hart is the same: it runs a process when one is ready, and sleeps when none is until its timer wakes it, a second later at most, since nothing lets one hart wake another yet. A process may run on one hart, then on another. The two processes of the boot are gone long before the other harts' first tick, and the shell is one process, so it takes a program that keeps two processes ready to see a second hart at work. At the shell's prompt:
+From then on every hart is the same: it runs a process when one is ready, and sleeps when none is. A hart that creates a process with fork wakes a sleeping hart with an interrupt, and that hart takes a process at once. The interrupt comes from a device QEMU only has when asked, which is why the kernel runs on the machine virt,aclint=on; without it a sleeping hart finds the process when its timer wakes it, a second later at most. A process may run on one hart, then on another. No hart is woken for the two processes of the boot, which are gone long before the other harts' first tick, and the shell is one process, so it takes a program that forks to see a second hart at work. At the shell's prompt:
 
     > harts
     process 1 replaced its program and returned every page of the old one
     process 1 forked process 0
     two processes until a key is pressed
-    hart 3 runs process 1
+    hart 1 runs process 0
 
-The line of the hart comes within a second, before or after the program's own, from whichever hart woke first, with whichever process was ready then. Press a key to end the program. Each hart has its own timer and its own context in the interrupt controller. The kernel's locks wait for one another across harts, the console has one so that two harts' lines do not mix, and the disk serves one hart at a time. When the kernel panics on one hart, the others stop at the next lock they take.
+The line of the hart comes at once, before or after the program's own, with whichever process was ready when the hart looked: the child, or the parent when the parent's hart had moved on to the child. Press a key to end the program. Each hart has its own timer and its own context in the interrupt controller. The kernel's locks wait for one another across harts, the console has one so that two harts' lines do not mix, and the disk serves one hart at a time. When the kernel panics on one hart, the others stop at the next lock they take.
 
 To stop QEMU without the shell, press Ctrl-A, then X. QEMU uses a whole processor core while the shell waits at its prompt: a process cannot sleep yet, so the shell keeps asking for input.
 

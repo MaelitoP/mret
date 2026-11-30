@@ -8,6 +8,7 @@ use crate::page::PAGE_SIZE;
 use crate::paging;
 use crate::plic;
 use crate::scheduler;
+use crate::sswi;
 use crate::timer;
 use crate::trap;
 use crate::uart::println;
@@ -26,7 +27,7 @@ const _: () = assert!(
     TRAP_STACK_SIZE.is_multiple_of(PAGE_SIZE) && KERNEL_STACK_SIZE.is_multiple_of(PAGE_SIZE)
 );
 
-// The CLINT starts with one 32-bit `msip` register per hart.
+// An ACLINT MSWI is one 32-bit `msip` register per hart, and a CLINT starts with them.
 const MSIP_SIZE: usize = 4;
 
 unsafe extern "C" {
@@ -94,6 +95,12 @@ pub fn assert_stacks_reserved() {
     );
 }
 
+/// How many harts run the kernel: the harts `0..online_count()`, since hart 0 releases the others
+/// in the order of their ids.
+pub fn online_count() -> usize {
+    ONLINE_HARTS.load(Ordering::Acquire)
+}
+
 /// Records `satp`, the value of the kernel's address space, for the other harts to start in and
 /// for every hart to idle in.
 ///
@@ -121,13 +128,13 @@ pub fn kernel_satp() -> usize {
 ///
 /// # Safety
 ///
-/// `clint` must be the address of the CLINT's MMIO block, identity-mapped, on a machine with
+/// `mswi` must be the address of the harts' `msip` registers, identity-mapped, on a machine with
 /// `count` harts numbered from 0. `publish_kernel_satp`, `timer::init` and `plic::init` must
 /// have run: a released hart uses all three.
-pub unsafe fn start_others(count: usize, clint: usize) {
+pub unsafe fn start_others(count: usize, mswi: usize) {
     for hart in 1..count.min(MAX_HARTS) {
-        let msip = ptr::with_exposed_provenance_mut::<u32>(clint + MSIP_SIZE * hart);
-        // SAFETY: the caller guarantees the CLINT and that it has an `msip` for this hart.
+        let msip = ptr::with_exposed_provenance_mut::<u32>(mswi + MSIP_SIZE * hart);
+        // SAFETY: the caller guarantees the registers and that there is one for this hart.
         unsafe { msip.write_volatile(1) };
         while ONLINE_HARTS.load(Ordering::Acquire) != hart + 1 {
             hint::spin_loop();
@@ -166,6 +173,7 @@ pub extern "C" fn hart_main() -> ! {
     println!("hart {} running in S-mode", id());
     timer::init_hart();
     plic::init_hart();
+    sswi::init_hart();
     ONLINE_HARTS.fetch_add(1, Ordering::Release);
     // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, this hart holds no lock and `satp`
     // holds the kernel's address space.

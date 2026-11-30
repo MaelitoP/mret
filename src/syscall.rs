@@ -135,7 +135,8 @@ fn read(pointer: usize, length: usize) -> Result<usize, Error> {
 
 /// Creates a process that runs the current one's program from the state in `frame`, with a copy
 /// of its memory (`Process::fork`), and returns its number plus one: the new process finds 0 in
-/// `a0` when its turn comes. The current process keeps the processor.
+/// `a0` when its turn comes. The current process keeps the processor, and an idle hart, if
+/// any, is woken to take a ready process.
 ///
 /// # Errors
 ///
@@ -156,6 +157,7 @@ fn fork(frame: &TrapFrame) -> Result<usize, Error> {
         "process {} forked process {child_number}",
         scheduler.current_index()
     );
+    scheduler.wake_idle_harts();
     Ok(child_number + 1)
 }
 

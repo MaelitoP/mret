@@ -15,5 +15,5 @@ if [ "$disk" != none ]; then
     set -- -drive "file=$escaped,if=none,format=raw,readonly=on,id=disk" \
         -device virtio-blk-device,drive=disk "$@"
 fi
-exec qemu-system-riscv64 -machine virt -bios none -nographic \
+exec qemu-system-riscv64 -machine virt,aclint=on -bios none -nographic \
     -global virtio-mmio.force-legacy=false "$@"

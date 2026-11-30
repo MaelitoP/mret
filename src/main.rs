@@ -15,6 +15,7 @@ mod paging;
 mod plic;
 mod process;
 mod scheduler;
+mod sswi;
 mod syscall;
 mod test_device;
 mod timer;
@@ -51,8 +52,11 @@ struct Platform {
     hart_count: usize,
     uart: Range<usize>,
     plic: Range<usize>,
-    /// `None` on a machine with another kind of CLINT: the other harts then stay in `_start`.
-    clint: Option<Range<usize>>,
+    /// The harts' `msip` registers, an ACLINT MSWI or the start of a CLINT. `None` on a machine
+    /// with neither: the other harts then stay in `_start`.
+    mswi: Option<Range<usize>>,
+    /// `None` on a machine without an ACLINT SSWI: an idle hart then waits for its tick.
+    sswi: Option<Range<usize>>,
     test_device: Range<usize>,
     block_device: Option<MmioDevice>,
     device_tree: Range<usize>,
@@ -80,10 +84,9 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
         // is off.
         unsafe { virtio_block::is_block_device(slot.start) }
     })?;
-    let clint = match tree.mmio("sifive,clint0") {
-        Ok(clint) => Some(clint),
-        Err(device_tree::Error::Missing(_)) => None,
-        Err(error) => return Err(error),
+    let mswi = match tree.find_mmio("riscv,aclint-mswi")? {
+        None => tree.find_mmio("sifive,clint0")?,
+        mswi => mswi,
     };
     Ok(Platform {
         ram: tree.memory()?,
@@ -91,7 +94,8 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
         hart_count: tree.hart_count()?,
         uart,
         plic: tree.mmio("riscv,plic0")?,
-        clint,
+        mswi,
+        sswi: tree.find_mmio("riscv,aclint-sswi")?,
         test_device,
         block_device,
         device_tree: dtb..dtb + tree.size(),
@@ -133,7 +137,7 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     let kernel_space =
         KernelSpace::new(&mut pages, &platform).expect("free RAM holds the page tables");
     // SAFETY: `kernel_space` identity-maps the kernel image, all of RAM except the guard page
-    // under each hart's kernel stack, and the UART, PLIC, CLINT and test device blocks and the
+    // under each hart's kernel stack, and the UART, PLIC, MSWI, SSWI and test device blocks and the
     // block device's slot, which is everything the kernel touches.
     unsafe { kernel_space.activate() };
     // The heap and `virtio_block::init` lock `page::ALLOCATOR` themselves.
@@ -143,7 +147,17 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
     unsafe { plic::init(platform.plic.start) };
     plic::init_hart();
-    // After the two stores above: a hart that reads this value has them too.
+    match &platform.sswi {
+        // SAFETY: the device tree describes this machine, which numbers its harts from 0, as QEMU
+        // virt does, and whose SSWI has a register for each of them, and `kernel_space` maps
+        // `platform.sswi`.
+        Some(sswi) => unsafe { sswi::init(sswi.start) },
+        None if platform.hart_count > 1 => {
+            println!("no riscv,aclint-sswi: an idle hart waits for its tick")
+        }
+        None => {}
+    }
+    // After the stores above: a hart that reads this value has them too.
     // SAFETY: `kernel_space` is active, and it lives as long as `kmain`, which never returns: its
     // tables are never freed.
     unsafe { hart::publish_kernel_satp(kernel_space.satp()) };
@@ -154,13 +168,13 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
             hart::MAX_HARTS
         );
     }
-    match &platform.clint {
+    match &platform.mswi {
         // SAFETY: the device tree describes this machine and numbers its harts `0..hart_count`,
-        // as QEMU virt does, `kernel_space` maps the CLINT, and the kernel's address space, the
-        // timer's frequency and the PLIC's address were recorded above.
-        Some(clint) => unsafe { hart::start_others(platform.hart_count, clint.start) },
+        // as QEMU virt does, `kernel_space` maps the `msip` registers, and the kernel's address
+        // space, the timer's frequency and the PLIC's address were recorded above.
+        Some(mswi) => unsafe { hart::start_others(platform.hart_count, mswi.start) },
         None if platform.hart_count > 1 => {
-            println!("no sifive,clint0: the other harts stay parked")
+            println!("no riscv,aclint-mswi or sifive,clint0: the other harts stay parked")
         }
         None => {}
     }
@@ -178,6 +192,7 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
         test_device::power_off(test_device::ExitCode::Success);
     }
     timer::init_hart();
+    sswi::init_hart();
     // SAFETY: `trap::init` ran, `sstatus.SIE` was never set, no guard is alive, `satp` holds the
     // kernel's address space, and nothing in this frame is used again: `kernel_space` has no
     // destructor, and its tables stay.

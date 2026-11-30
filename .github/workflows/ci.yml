@@ -20,3 +20,4 @@ jobs:
       - run: python3 tests/boot.py --harts 4
       - run: python3 tests/boot.py --harts 4 --release
       - run: python3 tests/boot.py --harts 9
+      - run: python3 tests/boot.py --harts 4 --no-aclint

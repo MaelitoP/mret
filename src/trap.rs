@@ -7,12 +7,14 @@ use crate::page;
 use crate::paging::Access;
 use crate::plic;
 use crate::scheduler::{self, Next};
+use crate::sswi;
 use crate::syscall;
 use crate::timer;
 use crate::uart::{self, println};
 use crate::virtio_block;
 
 const SCAUSE_INTERRUPT: usize = 1 << 63;
+const SUPERVISOR_SOFTWARE_INTERRUPT: usize = SCAUSE_INTERRUPT | 1;
 const SUPERVISOR_TIMER_INTERRUPT: usize = SCAUSE_INTERRUPT | 5;
 const SUPERVISOR_EXTERNAL_INTERRUPT: usize = SCAUSE_INTERRUPT | 9;
 const BREAKPOINT: usize = 3;
@@ -213,6 +215,11 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     let stval = csr_read!("stval");
 
     let next = match scause {
+        // Sent while this hart idled, and it took a process before it slept: nothing is left to do.
+        SUPERVISOR_SOFTWARE_INTERRUPT => {
+            sswi::clear_pending();
+            Next::Resume
+        }
         SUPERVISOR_TIMER_INTERRUPT => {
             assert!(
                 csr_read!("sstatus") & SSTATUS_SPP == 0,

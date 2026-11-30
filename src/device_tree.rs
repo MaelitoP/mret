@@ -97,9 +97,15 @@ impl<'a> DeviceTree<'a> {
 
     /// The first `reg` entry of the first node whose `compatible` list holds `compatible`.
     pub fn mmio(&self, compatible: &'static str) -> Result<Range<usize>, Error> {
+        self.find_mmio(compatible)?
+            .ok_or(Error::Missing(compatible))
+    }
+
+    /// As `mmio`, or `None` when no node's `compatible` list holds `compatible`.
+    pub fn find_mmio(&self, compatible: &str) -> Result<Option<Range<usize>>, Error> {
         self.find(|node| node.is_compatible(compatible))?
-            .ok_or(Error::Missing(compatible))?
-            .reg()
+            .map(|node| node.reg())
+            .transpose()
     }
 
     /// The first node whose `compatible` list holds `compatible` and whose `reg` `matches`

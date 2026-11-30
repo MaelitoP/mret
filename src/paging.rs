@@ -211,8 +211,8 @@ pub struct KernelSpace(AddressSpace);
 
 impl KernelSpace {
     /// Identity-maps the kernel image (text read/execute, rodata read-only, the rest read/write),
-    /// the rest of RAM, and the UART, PLIC, CLINT and test device blocks of `platform`. The guard
-    /// page under each hart's kernel stack stays unmapped.
+    /// the rest of RAM, and the UART, PLIC, MSWI, SSWI and test device blocks of `platform`. The
+    /// guard page under each hart's kernel stack stays unmapped.
     pub fn new(pages: &mut page::Allocator, platform: &Platform) -> Result<Self, OutOfMemory> {
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
         let mut space = AddressSpace::with_root(root);
@@ -231,7 +231,8 @@ impl KernelSpace {
         let block_device = platform.block_device.as_ref().map(|device| &device.reg);
         for mmio in [&platform.uart, &platform.plic, &platform.test_device]
             .into_iter()
-            .chain(&platform.clint)
+            .chain(&platform.mswi)
+            .chain(&platform.sswi)
             .chain(block_device)
         {
             space.identity_map(pages, mmio.clone(), Permissions::ReadWrite)?;

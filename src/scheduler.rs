@@ -4,6 +4,7 @@ use crate::hart;
 use crate::lock::SpinLock;
 use crate::paging;
 use crate::process::Process;
+use crate::sswi;
 use crate::timer;
 use crate::trap::{self, TrapFrame};
 use crate::uart::println;
@@ -190,6 +191,15 @@ impl Scheduler {
         Some((index, frame))
     }
 
+    /// Interrupts at most as many idle harts as there are ready processes, so that each takes one
+    /// now instead of at its next tick. A hart that finds none left sleeps again.
+    pub fn wake_idle_harts(&self) {
+        let idle = (0..hart::online_count()).filter(|&hart| self.current[hart].is_none());
+        for hart in idle.take(self.ready_count()) {
+            sswi::raise(hart);
+        }
+    }
+
     /// Puts `process` in the slot of this hart's process, under the same number, and makes it
     /// the hart's process: `satp` holds its address space and `frame` the state it starts from.
     /// Returns the process it replaced, whose address space `satp` no longer holds, so the caller
@@ -215,6 +225,12 @@ impl Scheduler {
         self.processes[index].is_some() && !self.current.contains(&Some(index))
     }
 
+    fn ready_count(&self) -> usize {
+        (0..self.processes.len())
+            .filter(|&index| self.is_ready(index))
+            .count()
+    }
+
     /// The first slot after `index`, in round-robin order, that holds a ready process.
     fn next_ready(&self, index: usize) -> Option<usize> {
         let count = self.processes.len();
@@ -230,8 +246,9 @@ impl Scheduler {
 }
 
 /// Runs processes on this hart for good: takes a ready one and drops to U-mode in it, and
-/// sleeps until the hart's next interrupt while none is ready. The hart's kernel stack is used
-/// again from its top: every frame on it is abandoned, the caller's included.
+/// sleeps until the hart's next interrupt while none is ready: its tick, a device's, or the one
+/// `Scheduler::wake_idle_harts` sends. The hart's kernel stack is used again from its top: every
+/// frame on it is abandoned, the caller's included.
 ///
 /// # Safety
 ///
@@ -258,6 +275,9 @@ extern "C" fn idle() -> ! {
         // Before the `wfi`: a tick that is pending would end it at once, for ever. And a process
         // taken below gets a whole turn.
         timer::arm();
+        // Cleared before the claim, never after: one sent after the clear is found by the claim or
+        // still pending at the `wfi`.
+        sswi::clear_pending();
         // The guard is dropped here: none may be alive across `enter_user`, which never returns.
         let claimed = SCHEDULER.lock().claim_ready();
         if let Some((index, frame)) = claimed {

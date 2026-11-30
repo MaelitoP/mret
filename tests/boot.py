@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Boots the kernel in QEMU and checks its console output and exit code.
 
-Usage: tests/boot.py [--harts N] [--no-disk | --no-filesystem] [cargo run options, such as --release]
+Usage: tests/boot.py [--harts N] [--no-aclint] [--no-disk | --no-filesystem] [cargo run options, such as --release]
 
 With --harts N, QEMU runs N harts instead of one: each hart but the first must say that it reached
 the kernel, in order, up to the MAX_HARTS the kernel has stacks for, and one of the harts must
-take a process that another hart was running. When that happens depends on the host, so those
-lines are counted and left out of the comparison.
+take a process while another hart runs one. When that happens depends on the host, so those
+lines are counted and left out of the comparison. A hart that a fork woke and one whose tick came
+print the same line: this shows a takeover, not that the wake-up works.
+
+With --no-aclint, QEMU's machine has a CLINT and no ACLINT: the harts must start all the same,
+and with several the kernel must say that an idle hart waits for its tick.
 
 With --no-disk, QEMU runs without the disk: the kernel must say so in place of the block device's
 lines and of everything after them, since it has no program to run. With --no-filesystem, the disk
@@ -41,9 +45,10 @@ FILESYSTEM_LINES = r"(?m)^filesystem: .*\n(?:.*\n)*?missing: .*\n"
 # hart::MAX_HARTS in src/hart.rs.
 MAX_HARTS = 8
 HART_LINES = r"(?m)(?:^hart \d+ running in S-mode\n)+"
+NO_SSWI_LINE = "no riscv,aclint-sswi: an idle hart waits for its tick\n"
 # The line of a hart that leaves its idle loop with a process. Hart 0 prints the first one, at
-# boot, at a known place. With several harts, a hart prints another whenever its tick finds a
-# process ready, which the program `harts` makes sure of.
+# boot, at a known place. With several harts, a hart prints another whenever a fork wakes it, or
+# its tick comes, while a process is ready, which the program `harts` makes sure of.
 TAKEOVER_LINE = r"(?m)^hart \d+ runs process \d+\n"
 PROMPT = "\n> "
 # An empty line, and Enter as a terminal sends it.
@@ -63,8 +68,15 @@ def main():
         harts = int(value[0])
         del arguments[index : index + 2]
     hart_lines = ""
+    # After the runner's own -machine option, which QEMU merges it with.
+    machine = []
+    if "--no-aclint" in arguments:
+        arguments.remove("--no-aclint")
+        machine = ["-machine", "aclint=off"]
+        if harts > 1:
+            hart_lines = NO_SSWI_LINE
     if harts > MAX_HARTS:
-        hart_lines = f"{harts} harts, of which only {MAX_HARTS} have stacks\n"
+        hart_lines += f"{harts} harts, of which only {MAX_HARTS} have stacks\n"
     for hart in range(1, min(harts, MAX_HARTS)):
         hart_lines += f"hart {hart} running in S-mode\n"
     expected = replace(EXPECTED.read_text(), HART_LINES, hart_lines)
@@ -73,7 +85,7 @@ def main():
     if "--no-disk" in arguments:
         arguments.remove("--no-disk")
         expected = replace(expected, LINES_FROM_BLOCK_DEVICE, NO_DISK_LINES)
-        return boot(arguments, harts, "none", expected, False)
+        return boot(arguments, harts, machine, "none", expected, False)
     if "--no-filesystem" in arguments:
         arguments.remove("--no-filesystem")
         expected = replace(expected, FILESYSTEM_LINES, NO_FILESYSTEM_LINE)
@@ -81,8 +93,8 @@ def main():
         with tempfile.NamedTemporaryFile() as disk:
             disk.write(bytes(DISK_SIZE))
             disk.flush()
-            return boot(arguments, harts, disk.name, expected, False)
-    return boot(arguments, harts, None, expected, harts > 1)
+            return boot(arguments, harts, machine, disk.name, expected, False)
+    return boot(arguments, harts, machine, None, expected, harts > 1)
 
 
 def replace(expected, lines, line):
@@ -92,7 +104,7 @@ def replace(expected, lines, line):
     return expected
 
 
-def boot(arguments, harts, disk, expected, expects_takeover):
+def boot(arguments, harts, machine, disk, expected, expects_takeover):
     environment = dict(os.environ)
     environment.pop(DISK_VARIABLE, None)
     if disk is not None:
@@ -102,7 +114,7 @@ def boot(arguments, harts, disk, expected, expects_takeover):
     # before the first timer tick switches between them, whatever the host's speed, but for the
     # waits on the disk: see "Boot test" in ARCHITECTURE.md.
     # -m is not QEMU's default 128M, so the kernel must read the RAM size from the device tree.
-    command += ["--", "-icount", "shift=7", "-m", "256M", "-smp", str(harts)]
+    command += ["--", "-icount", "shift=7", "-m", "256M", "-smp", str(harts), *machine]
     process = subprocess.Popen(
         command,
         cwd=ROOT,
