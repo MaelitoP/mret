@@ -78,8 +78,7 @@ fn write(offset: usize, value: u8) {
 ///
 /// # Safety
 ///
-/// `base` must be the address of the NS16550A's MMIO block, and the block must be identity-mapped
-/// once paging is on.
+/// `base` must be the address the kernel maps the NS16550A's MMIO block at.
 pub unsafe fn init(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     // QEMU ignores the baud divisor; real hardware also needs DLL/DLM set.

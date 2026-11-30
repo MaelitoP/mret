@@ -128,7 +128,7 @@ pub fn kernel_satp() -> usize {
 ///
 /// # Safety
 ///
-/// `mswi` must be the address of the harts' `msip` registers, identity-mapped, on a machine with
+/// `mswi` must be the address the kernel maps the harts' `msip` registers at, on a machine with
 /// `count` harts numbered from 0. `publish_kernel_satp`, `timer::init` and `plic::init` must
 /// have run: a released hart uses all three.
 pub unsafe fn start_others(count: usize, mswi: usize) {
@@ -157,8 +157,8 @@ pub fn halt() -> ! {
     }
 }
 
-/// Where `_start` sends every hart but hart 0, in S-mode with paging off, on its own kernel stack.
-/// The hart then runs processes as hart 0 does.
+/// Where `_start` sends every hart but hart 0, in S-mode with `paging::BOOT_ROOT` in `satp`, on its
+/// own kernel stack. The hart then runs processes as hart 0 does.
 pub extern "C" fn hart_main() -> ! {
     trap::init();
     let satp = loop {

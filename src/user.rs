@@ -126,7 +126,7 @@ pub fn load(
     let text_address = FIRST_STACK_PAGE + text_offset;
     // The stack pointer stays 16-byte aligned.
     let stack_pointer = text_address - text_address % 16;
-    // The program was written through its pages' physical addresses, and a page may have held
+    // The program was written through the kernel's mapping of its pages, and a page may have held
     // another program's code. The hart that runs it executes a `fence.i` first
     // (`Process::resume`), which only covers another hart's stores after a data fence there.
     atomic::fence(Ordering::SeqCst);

@@ -8,9 +8,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use abi::Error;
 use user::{exec, exit, system_call, write, yield_now};
 
-// Must match `ORIGIN` in the kernel's linker.ld, the start of the kernel image: mapped in every
-// process, without the U bit.
-const KERNEL_IMAGE: usize = 0x8000_0000;
+// Where the kernel image is linked (`ORIGIN` of `DIRECT_MAP` in the kernel's linker.ld): refused
+// as every address outside the lower half is.
+const KERNEL_IMAGE: usize = 0xffff_ffc0_8000_0000;
 
 // Atomics in statics, which a constant would not be: the ELF needs a `.data` and a `.bss` for the
 // kernel to load.

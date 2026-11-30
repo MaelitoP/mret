@@ -7,6 +7,7 @@ use core::sync::atomic::{self, Ordering};
 use crate::device_tree::MmioDevice;
 use crate::lock::SpinLock;
 use crate::page::{self, PAGE_SIZE};
+use crate::paging;
 use crate::plic;
 use crate::trap;
 
@@ -227,13 +228,14 @@ pub unsafe fn is_block_device(base: usize) -> bool {
 ///
 /// # Safety
 ///
-/// `device` must be a slot for which `is_block_device` holds, identity-mapped, that nothing else
-/// drives. `plic::init` must have run, and this must be called at most once.
+/// `device` must be a slot as the device tree gives it, with the physical address of its
+/// registers, for which `is_block_device` holds, which the kernel's address space maps and nothing
+/// else drives. `plic::init` must have run, and this must be called at most once.
 pub unsafe fn init(device: &MmioDevice) -> Result<u64, Error> {
     let interrupt =
         plic::Source::new(device.interrupt).ok_or(Error::InvalidInterrupt(device.interrupt))?;
     let registers = Registers {
-        base: device.reg.start,
+        base: paging::physical_to_virtual(device.reg.start),
     };
     let version = registers.read(VERSION);
     if version != MODERN_VERSION {
@@ -298,15 +300,18 @@ fn set_up(registers: &Registers) -> Result<(NonNull<Queue>, NonNull<Request>), E
         )
     };
     registers.write(QUEUE_NUM, QUEUE_SIZE as u32);
-    // The device is given physical addresses, which the identity mapping makes equal to the
-    // kernel's pointers.
-    registers.write_address(QUEUE_DESCRIPTORS, queue.as_ptr().expose_provenance());
-    registers.write_address(QUEUE_AVAILABLE, available.expose_provenance());
-    registers.write_address(QUEUE_USED, used.expose_provenance());
+    registers.write_address(QUEUE_DESCRIPTORS, physical_address(queue.as_ptr()));
+    registers.write_address(QUEUE_AVAILABLE, physical_address(available));
+    registers.write_address(QUEUE_USED, physical_address(used));
     registers.write(QUEUE_READY, 1);
     status |= STATUS_DRIVER_OK;
     registers.write(STATUS, status);
     Ok((queue, request))
+}
+
+/// The device reads and writes memory at physical addresses: it knows nothing of `satp`.
+fn physical_address<T>(pointer: *const T) -> usize {
+    paging::virtual_to_physical(pointer.expose_provenance())
 }
 
 fn allocate_page() -> Result<NonNull<u8>, Error> {
@@ -324,17 +329,17 @@ unsafe fn write_descriptors(queue: NonNull<Queue>, request: NonNull<Request>) {
     unsafe {
         let parts = [
             (
-                request.expose_provenance(),
+                physical_address(request),
                 offset_of!(Request, data) as u32,
                 DESCRIPTOR_NEXT,
             ),
             (
-                (&raw const (*request).data).expose_provenance(),
+                physical_address(&raw const (*request).data),
                 SECTOR_SIZE as u32,
                 DESCRIPTOR_NEXT | DESCRIPTOR_DEVICE_WRITES,
             ),
             (
-                (&raw const (*request).status).expose_provenance(),
+                physical_address(&raw const (*request).status),
                 1,
                 DESCRIPTOR_DEVICE_WRITES,
             ),

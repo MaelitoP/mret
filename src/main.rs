@@ -45,7 +45,7 @@ unsafe extern "C" {
     static _free_ram_start: [u8; 0];
 }
 
-/// What the device tree says about the machine.
+/// What the device tree says about the machine. Its ranges are physical addresses.
 struct Platform {
     ram: Range<usize>,
     timebase_frequency: usize,
@@ -67,22 +67,22 @@ struct Platform {
 ///
 /// # Safety
 ///
-/// `dtb` must be the address of a device tree blob that describes this machine, and nothing may
-/// write to the blob during the call.
+/// `dtb` must be the physical address of a device tree blob that describes this machine, nothing
+/// may write to the blob during the call, and `satp` must hold `paging::BOOT_ROOT`, which maps
+/// every device.
 unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
     // SAFETY: the caller guarantees the blob.
-    let tree = unsafe { DeviceTree::from_addr(dtb) }?;
+    let tree = unsafe { DeviceTree::from_addr(paging::physical_to_virtual(dtb)) }?;
     let uart = tree.mmio("ns16550a")?;
     // SAFETY: the tree describes this machine, and `KernelSpace::new` maps `Platform::uart`.
-    unsafe { uart::init(uart.start) };
+    unsafe { uart::init(paging::physical_to_virtual(uart.start)) };
     let test_device = tree.mmio("sifive,test0")?;
     // SAFETY: as for the UART, with `Platform::test_device`.
-    unsafe { test_device::init(test_device.start) };
+    unsafe { test_device::init(paging::physical_to_virtual(test_device.start)) };
     // QEMU virt has eight VirtIO slots, and the ones with no device behind them are in the tree too.
     let block_device = tree.mmio_device("virtio,mmio", |slot| {
-        // SAFETY: the tree describes this machine, so the slot's registers are there, and paging
-        // is off.
-        unsafe { virtio_block::is_block_device(slot.start) }
+        // SAFETY: the tree describes this machine, so the slot's registers are there.
+        unsafe { virtio_block::is_block_device(paging::physical_to_virtual(slot.start)) }
     })?;
     let mswi = match tree.find_mmio("riscv,aclint-mswi")? {
         None => tree.find_mmio("sifive,clint0")?,
@@ -105,7 +105,7 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
 extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     trap::init();
     // SAFETY: QEMU's reset code passes the address of the device tree it built for this machine,
-    // and the other harts are parked in `_start`.
+    // the other harts are parked in `_start`, and `_start` left `paging::BOOT_ROOT` in `satp`.
     let platform =
         unsafe { probe(dtb) }.unwrap_or_else(|error| panic!("device tree at {dtb:#x}: {error}"));
     println!("mret: kernel running in S-mode on hart {}", hart::id());
@@ -121,37 +121,43 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
         "uart at {:#x}, plic at {:#x}, test device at {:#x}",
         platform.uart.start, platform.plic.start, platform.test_device.start
     );
+    let ram_end = paging::physical_to_virtual(ram.end);
     assert!(
-        ram.start <= (&raw const _text_start).addr()
-            && (&raw const _free_ram_start).addr() <= ram.end,
+        paging::physical_to_virtual(ram.start) <= (&raw const _text_start).addr()
+            && (&raw const _free_ram_start).addr() <= ram_end,
         "the kernel image is outside RAM"
     );
     hart::assert_stacks_reserved();
+    let reserved = paging::physical_to_virtual(platform.device_tree.start)
+        ..paging::physical_to_virtual(platform.device_tree.end);
     let mut pages = page::ALLOCATOR.lock();
-    // SAFETY: called once, paging is off, the device tree says RAM ends at `ram.end`, and nothing
-    // but the device tree blob uses it above the kernel image. The kernel's address space
-    // activated below, and every process's space that shares its tables, identity-map free RAM, so
-    // it stays reachable for as long as `ALLOCATOR` is used.
-    *pages = unsafe { page::Allocator::new(ram.end, platform.device_tree.clone()) };
+    // SAFETY: called once, the device tree says RAM ends at `ram.end`, and nothing but the device
+    // tree blob uses it above the kernel image. `paging::BOOT_ROOT`, the kernel's address space
+    // activated below and every process's space that shares its tables map free RAM at these
+    // addresses, so it stays reachable for as long as `ALLOCATOR` is used.
+    *pages = unsafe { page::Allocator::new(ram_end, reserved) };
     demonstrate_pages(&mut pages);
     let kernel_space =
         KernelSpace::new(&mut pages, &platform).expect("free RAM holds the page tables");
-    // SAFETY: `kernel_space` identity-maps the kernel image, all of RAM except the guard page
-    // under each hart's kernel stack, and the UART, PLIC, MSWI, SSWI and test device blocks and the
-    // block device's slot, which is everything the kernel touches.
+    // SAFETY: `kernel_space` maps the kernel image, all of RAM except the guard page under each
+    // hart's kernel stack, and the UART, PLIC, MSWI, SSWI and test device blocks and the block
+    // device's slot, which is everything the kernel touches, where `paging::BOOT_ROOT` has them.
     unsafe { kernel_space.activate() };
     // The heap and `virtio_block::init` lock `page::ALLOCATOR` themselves.
     drop(pages);
-    println!("paging on (Sv39, identity-mapped)");
+    println!(
+        "kernel address space on (Sv39, physical memory at {:#x})",
+        paging::PHYSICAL_MEMORY_OFFSET
+    );
     timer::init(platform.timebase_frequency);
     // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
-    unsafe { plic::init(platform.plic.start) };
+    unsafe { plic::init(paging::physical_to_virtual(platform.plic.start)) };
     plic::init_hart();
     match &platform.sswi {
         // SAFETY: the device tree describes this machine, which numbers its harts from 0, as QEMU
         // virt does, and whose SSWI has a register for each of them, and `kernel_space` maps
         // `platform.sswi`.
-        Some(sswi) => unsafe { sswi::init(sswi.start) },
+        Some(sswi) => unsafe { sswi::init(paging::physical_to_virtual(sswi.start)) },
         None if platform.hart_count > 1 => {
             println!("no riscv,aclint-sswi: an idle hart waits for its tick")
         }
@@ -172,7 +178,9 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
         // SAFETY: the device tree describes this machine and numbers its harts `0..hart_count`,
         // as QEMU virt does, `kernel_space` maps the `msip` registers, and the kernel's address
         // space, the timer's frequency and the PLIC's address were recorded above.
-        Some(mswi) => unsafe { hart::start_others(platform.hart_count, mswi.start) },
+        Some(mswi) => unsafe {
+            hart::start_others(platform.hart_count, paging::physical_to_virtual(mswi.start))
+        },
         None if platform.hart_count > 1 => {
             println!("no riscv,aclint-mswi or sifive,clint0: the other harts stay parked")
         }

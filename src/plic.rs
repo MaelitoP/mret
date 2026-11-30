@@ -44,8 +44,8 @@ fn reg(offset: usize) -> *mut u32 {
 }
 
 fn read(offset: usize) -> u32 {
-    // SAFETY: `init` set BASE to the PLIC's MMIO block, identity-mapped once paging is on, and
-    // nothing reaches the PLIC before `init`.
+    // SAFETY: `init` set BASE to the address the PLIC's MMIO block is mapped at, and nothing
+    // reaches the PLIC before `init`.
     unsafe { reg(offset).read_volatile() }
 }
 
@@ -79,7 +79,7 @@ fn enable_word(source: Source) -> (usize, u32) {
 ///
 /// # Safety
 ///
-/// `base` must be the address of the PLIC's MMIO block, and the block must be identity-mapped.
+/// `base` must be the address the kernel maps the PLIC's MMIO block at.
 pub unsafe fn init(base: usize) {
     BASE.store(base, Ordering::Relaxed);
     enable(Source::UART);

@@ -16,7 +16,7 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 ///
 /// # Safety
 ///
-/// `base` must be the address of the SSWI's MMIO block, identity-mapped, on a machine whose
+/// `base` must be the address the kernel maps the SSWI's MMIO block at, on a machine whose
 /// harts are numbered from 0 and have a `setssip` register each.
 pub unsafe fn init(base: usize) {
     BASE.store(base, Ordering::Relaxed);

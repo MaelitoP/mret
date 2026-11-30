@@ -1,4 +1,4 @@
-use core::arch::asm;
+use core::arch::{asm, global_asm};
 use core::fmt;
 use core::mem;
 use core::ops::Range;
@@ -11,14 +11,18 @@ use crate::page::{self, PAGE_SIZE};
 const LEVELS: usize = 3;
 const INDEX_BITS: usize = 9;
 const ENTRIES_PER_TABLE: usize = 1 << INDEX_BITS;
-const PAGE_SHIFT: usize = PAGE_SIZE.trailing_zeros() as usize;
+pub const PAGE_SHIFT: usize = PAGE_SIZE.trailing_zeros() as usize;
 const PTE_PPN_SHIFT: usize = 10;
 // Sv39 virtual addresses are 39 bits, sign-extended: the lower half stops at bit 38.
 const LOWER_HALF_END: usize = 1 << 38;
-const SATP_MODE_SV39: usize = 8 << 60;
+pub const SATP_MODE_SV39: usize = 8 << 60;
+/// Where the kernel sees physical memory: a kernel address is a physical address plus this, the
+/// start of the upper half of Sv39.
+pub const PHYSICAL_MEMORY_OFFSET: usize = LOWER_HALF_END.wrapping_neg();
 // User pages live under this root entry and kernel mappings never do, so a process shares the
 // kernel's tables without ever writing them.
 const USER_ROOT_INDEX: usize = 1;
+const UPPER_HALF_ROOT_INDEX: usize = ENTRIES_PER_TABLE / 2;
 const ROOT_ENTRY_SHIFT: usize = PAGE_SHIFT + INDEX_BITS * (LEVELS - 1);
 /// The first user virtual address: the user range is the gigabyte that starts here.
 pub const USER_START: usize = USER_ROOT_INDEX << ROOT_ENTRY_SHIFT;
@@ -40,6 +44,62 @@ const PTE_FLAGS: usize = (1 << PTE_PPN_SHIFT) - 1;
 
 // `share_user_pages` walks the two levels under the root with two loops.
 const _: () = assert!(LEVELS == 3);
+
+// `linker.ld` asserts that it links the image this far from where it is loaded.
+global_asm!(
+    ".global _physical_memory_offset",
+    ".set _physical_memory_offset, {offset}",
+    offset = const PHYSICAL_MEMORY_OFFSET,
+);
+
+/// The address the kernel reaches physical address `paddr` at.
+///
+/// # Panics
+///
+/// If `paddr` is past what the upper half holds.
+pub fn physical_to_virtual(paddr: usize) -> usize {
+    paddr
+        .checked_add(PHYSICAL_MEMORY_OFFSET)
+        .expect("physical address past the upper half")
+}
+
+/// The physical address behind the kernel address `vaddr`.
+///
+/// # Panics
+///
+/// If `vaddr` is below `PHYSICAL_MEMORY_OFFSET`.
+pub fn virtual_to_physical(vaddr: usize) -> usize {
+    vaddr
+        .checked_sub(PHYSICAL_MEMORY_OFFSET)
+        .expect("not a kernel address")
+}
+
+#[repr(C, align(4096))]
+pub struct BootRoot([Entry; ENTRIES_PER_TABLE]);
+
+const _: () = assert!(align_of::<BootRoot>() == PAGE_SIZE);
+
+/// The root table `_start` puts in `satp`, which a hart holds until it activates the kernel's
+/// address space: all of physical memory at `PHYSICAL_MEMORY_OFFSET`, in 1 GiB leaves that allow
+/// S-mode everything. A and D are set, so the hart never writes it.
+pub static BOOT_ROOT: BootRoot = {
+    let mut entries = [Entry(0); ENTRIES_PER_TABLE];
+    let mut index = UPPER_HALF_ROOT_INDEX;
+    while index < ENTRIES_PER_TABLE {
+        let paddr = (index - UPPER_HALF_ROOT_INDEX) << ROOT_ENTRY_SHIFT;
+        entries[index] = Entry(
+            paddr >> PAGE_SHIFT << PTE_PPN_SHIFT
+                | PTE_READ
+                | PTE_WRITE
+                | PTE_EXECUTE
+                | PTE_ACCESSED
+                | PTE_DIRTY
+                | PTE_VALID,
+        );
+        index += 1;
+    }
+    BootRoot(entries)
+};
 
 unsafe extern "C" {
     static _text_start: [u8; 0];
@@ -154,7 +214,8 @@ impl Entry {
     }
 
     fn table(table: NonNull<u8>) -> Self {
-        Self(table.expose_provenance().get() >> PAGE_SHIFT << PTE_PPN_SHIFT | PTE_VALID)
+        let paddr = virtual_to_physical(table.expose_provenance().get());
+        Self(paddr >> PAGE_SHIFT << PTE_PPN_SHIFT | PTE_VALID)
     }
 
     fn is_valid(self) -> bool {
@@ -176,8 +237,9 @@ impl Entry {
 
     /// This leaf, marked by `copy_on_write`, writable again and pointing at `page`.
     fn writable_at(self, page: NonNull<u8>) -> Self {
+        let paddr = virtual_to_physical(page.expose_provenance().get());
         Self(
-            page.expose_provenance().get() >> PAGE_SHIFT << PTE_PPN_SHIFT
+            paddr >> PAGE_SHIFT << PTE_PPN_SHIFT
                 | self.0 & PTE_FLAGS & !PTE_COPY_ON_WRITE
                 | PTE_WRITE,
         )
@@ -196,8 +258,8 @@ impl Entry {
     }
 
     fn page(self) -> NonNull<u8> {
-        NonNull::new(ptr::with_exposed_provenance_mut(self.paddr()))
-            .expect("no entry points at address 0")
+        let vaddr = physical_to_virtual(self.paddr());
+        NonNull::new(ptr::with_exposed_provenance_mut(vaddr)).expect("a kernel address is not 0")
     }
 }
 
@@ -205,29 +267,31 @@ fn index(vaddr: usize, level: usize) -> usize {
     (vaddr >> (PAGE_SHIFT + INDEX_BITS * level)) & (ENTRIES_PER_TABLE - 1)
 }
 
-/// The kernel's address space: the identity mapping whose tables every process shares. Its
-/// tables are never freed.
+/// The kernel's address space: the mapping of physical memory at `PHYSICAL_MEMORY_OFFSET`, whose
+/// tables every process shares. Its tables are never freed.
 pub struct KernelSpace(AddressSpace);
 
 impl KernelSpace {
-    /// Identity-maps the kernel image (text read/execute, rodata read-only, the rest read/write),
-    /// the rest of RAM, and the UART, PLIC, MSWI, SSWI and test device blocks of `platform`. The
-    /// guard page under each hart's kernel stack stays unmapped.
+    /// Maps the kernel image (text read/execute, rodata read-only, the rest read/write), the rest
+    /// of RAM, and the UART, PLIC, MSWI, SSWI and test device blocks of `platform`, each at its
+    /// physical address plus `PHYSICAL_MEMORY_OFFSET`. The guard page under each hart's kernel
+    /// stack stays unmapped.
     pub fn new(pages: &mut page::Allocator, platform: &Platform) -> Result<Self, OutOfMemory> {
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
         let mut space = AddressSpace::with_root(root);
-        let text_start = (&raw const _text_start).addr();
-        let rodata_start = (&raw const _rodata_start).addr();
-        let data_start = (&raw const _data_start).addr();
-        space.identity_map(pages, text_start..rodata_start, Permissions::ReadExecute)?;
-        space.identity_map(pages, rodata_start..data_start, Permissions::Read)?;
+        let text_start = virtual_to_physical((&raw const _text_start).addr());
+        let rodata_start = virtual_to_physical((&raw const _rodata_start).addr());
+        let data_start = virtual_to_physical((&raw const _data_start).addr());
+        space.direct_map(pages, text_start..rodata_start, Permissions::ReadExecute)?;
+        space.direct_map(pages, rodata_start..data_start, Permissions::Read)?;
         let mut mapped_end = data_start;
         for hart in 0..hart::MAX_HARTS {
             let guard = hart::stack_guard(hart);
-            space.identity_map(pages, mapped_end..guard.start, Permissions::ReadWrite)?;
+            let guard = virtual_to_physical(guard.start)..virtual_to_physical(guard.end);
+            space.direct_map(pages, mapped_end..guard.start, Permissions::ReadWrite)?;
             mapped_end = guard.end;
         }
-        space.identity_map(pages, mapped_end..platform.ram.end, Permissions::ReadWrite)?;
+        space.direct_map(pages, mapped_end..platform.ram.end, Permissions::ReadWrite)?;
         let block_device = platform.block_device.as_ref().map(|device| &device.reg);
         for mmio in [&platform.uart, &platform.plic, &platform.test_device]
             .into_iter()
@@ -235,12 +299,12 @@ impl KernelSpace {
             .chain(&platform.sswi)
             .chain(block_device)
         {
-            space.identity_map(pages, mmio.clone(), Permissions::ReadWrite)?;
+            space.direct_map(pages, mmio.clone(), Permissions::ReadWrite)?;
         }
         Ok(Self(space))
     }
 
-    /// Points `satp` at this address space, which turns paging on if it was off.
+    /// Points `satp` at this address space.
     ///
     /// # Safety
     ///
@@ -260,8 +324,7 @@ impl KernelSpace {
     }
 }
 
-/// Points `satp` at the address space whose `satp` value this is, which turns paging on if it was
-/// off.
+/// Points `satp` at the address space whose `satp` value this is.
 ///
 /// # Safety
 ///
@@ -270,7 +333,7 @@ impl KernelSpace {
 ///
 /// # Panics
 ///
-/// If the hart does not support Sv39: `satp` then ignores the write.
+/// If `satp` does not take the value.
 pub unsafe fn activate(satp: usize) {
     let active: usize;
     // SAFETY: the caller guarantees the next instruction and the stack stay mapped.
@@ -323,14 +386,15 @@ impl AddressSpace {
     ///
     /// # Panics
     ///
-    /// If `kernel` maps anything in the user range.
+    /// If `kernel` maps anything in the lower half.
     pub fn process(kernel: &KernelSpace, pages: &mut page::Allocator) -> Result<Self, OutOfMemory> {
         let kernel_root = kernel.0.root;
         // SAFETY: the kernel's root is a whole page of initialized entries.
-        let user_entry = unsafe { kernel_root.add(USER_ROOT_INDEX).read() };
+        let maps_lower_half = (0..UPPER_HALF_ROOT_INDEX)
+            .any(|index| unsafe { kernel_root.add(index).read() }.is_valid());
         assert!(
-            !user_entry.is_valid(),
-            "the kernel's address space maps user pages"
+            !maps_lower_half,
+            "the kernel's address space maps the lower half"
         );
         kernel.0.empty_sibling(pages)
     }
@@ -531,15 +595,18 @@ impl AddressSpace {
         freed
     }
 
-    fn identity_map(
+    /// `range` is physical: maps each of its pages at `physical_to_virtual` of its address, for
+    /// S-mode.
+    fn direct_map(
         &mut self,
         pages: &mut page::Allocator,
         range: Range<usize>,
         permissions: Permissions,
     ) -> Result<(), OutOfMemory> {
         let start = range.start - range.start % PAGE_SIZE;
-        for addr in (start..range.end).step_by(PAGE_SIZE) {
-            self.map(pages, addr, addr, permissions, Privilege::Supervisor)?;
+        for paddr in (start..range.end).step_by(PAGE_SIZE) {
+            let vaddr = physical_to_virtual(paddr);
+            self.map(pages, vaddr, paddr, permissions, Privilege::Supervisor)?;
         }
         Ok(())
     }
@@ -558,7 +625,7 @@ impl AddressSpace {
         permissions: Permissions,
     ) -> Result<NonNull<u8>, OutOfMemory> {
         let page = pages.alloc().ok_or(OutOfMemory)?;
-        let paddr = page.expose_provenance().get();
+        let paddr = virtual_to_physical(page.expose_provenance().get());
         if let Err(error) = self.map(pages, vaddr, paddr, permissions, Privilege::User) {
             // SAFETY: `page` comes from `alloc` above and was not mapped.
             unsafe { pages.free(page) };
@@ -570,9 +637,9 @@ impl AddressSpace {
 
     /// # Panics
     ///
-    /// If either address is not a page boundary, if `vaddr` is outside the lower half of the
-    /// Sv39 address space, if `vaddr` is in the user range for a kernel mapping or outside it for
-    /// a user one, or if `vaddr` is already mapped.
+    /// If either address is not a page boundary, if `vaddr` is outside the user range for a user
+    /// mapping or below `PHYSICAL_MEMORY_OFFSET` for a kernel one, or if `vaddr` is already
+    /// mapped.
     fn map(
         &mut self,
         pages: &mut page::Allocator,
@@ -582,15 +649,19 @@ impl AddressSpace {
         privilege: Privilege,
     ) -> Result<(), OutOfMemory> {
         assert!(
-            vaddr.is_multiple_of(PAGE_SIZE)
-                && paddr.is_multiple_of(PAGE_SIZE)
-                && vaddr < LOWER_HALF_END,
+            vaddr.is_multiple_of(PAGE_SIZE) && paddr.is_multiple_of(PAGE_SIZE),
             "invalid mapping {vaddr:#x} -> {paddr:#x}"
         );
-        assert!(
-            (index(vaddr, LEVELS - 1) == USER_ROOT_INDEX) == (privilege == Privilege::User),
-            "{vaddr:#x} is on the wrong side of the user range"
-        );
+        match privilege {
+            Privilege::User => assert!(
+                (USER_START..USER_END).contains(&vaddr),
+                "{vaddr:#x} is outside the user range"
+            ),
+            Privilege::Supervisor => assert!(
+                vaddr >= PHYSICAL_MEMORY_OFFSET,
+                "{vaddr:#x} is below the upper half"
+            ),
+        }
         let entry = self.level0_slot_or_alloc(pages, vaddr)?;
         // SAFETY: `level0_slot_or_alloc` returns an entry of a table of this space, which `alloc` zeroed, so
         // it is initialized.
@@ -629,9 +700,9 @@ impl AddressSpace {
         Ok(unsafe { table.add(index(vaddr, 0)) })
     }
 
-    /// Copies the bytes at user virtual address `source` into `destination`, through the identity
-    /// mapping of each page: the kernel never reads a user page through its user address. A page
-    /// the process may read and has not touched yet is allocated, as its own access would. A
+    /// Copies the bytes at user virtual address `source` into `destination`, through the kernel's
+    /// own mapping of each page: the kernel never reads a user page through its user address. A
+    /// page the process may read and has not touched yet is allocated, as its own access would. A
     /// `destination` of length 0 reads nothing and checks nothing.
     ///
     /// # Errors
@@ -648,18 +719,13 @@ impl AddressSpace {
         let mut vaddr = source;
         let mut rest = destination;
         while !rest.is_empty() {
-            let (paddr, len) = self.user_chunk(pages, vaddr, rest.len(), Access::Read)?;
+            let (bytes, len) = self.user_chunk(pages, vaddr, rest.len(), Access::Read)?;
             let (chunk, tail) = mem::take(&mut rest).split_at_mut(len);
-            // SAFETY: `paddr..paddr + len` is inside one user page, which `map_user` took from
-            // `page::ALLOCATOR`: free RAM, identity-mapped in every address space. No reference to
-            // a user page exists, and `chunk` is borrowed exclusively, so the two do not overlap.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    ptr::with_exposed_provenance(paddr),
-                    chunk.as_mut_ptr(),
-                    len,
-                )
-            };
+            // SAFETY: the `len` bytes at `bytes` are inside one user page, which `map_user` took
+            // from `page::ALLOCATOR`: free RAM, mapped for the kernel in every address space. No
+            // reference to a user page exists, and `chunk` is borrowed exclusively, so the two
+            // do not overlap.
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), chunk.as_mut_ptr(), len) };
             // Cannot wrap: `level0_entry` refuses every address from `LOWER_HALF_END` up.
             vaddr += len;
             rest = tail;
@@ -684,17 +750,11 @@ impl AddressSpace {
         let mut vaddr = destination;
         let mut rest = source;
         while !rest.is_empty() {
-            let (paddr, len) = self.user_chunk(pages, vaddr, rest.len(), Access::Write)?;
+            let (bytes, len) = self.user_chunk(pages, vaddr, rest.len(), Access::Write)?;
             let (chunk, tail) = rest.split_at(len);
             // SAFETY: as in `read_user`, with the user page as the destination. `Elf::parse`
             // refuses a segment that is writable and executable, so no `fence.i` is needed.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    chunk.as_ptr(),
-                    ptr::with_exposed_provenance_mut(paddr),
-                    len,
-                )
-            };
+            unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), bytes.as_ptr(), len) };
             vaddr += len;
             rest = tail;
         }
@@ -723,31 +783,32 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// The physical address of user address `vaddr`, and how many of the `length` bytes from
-    /// there are on its page. Resolves what would be a page fault for the process.
+    /// The kernel's pointer to the byte at user address `vaddr`, and how many of the `length`
+    /// bytes from there are on its page. Resolves what would be a page fault for the process.
     fn user_chunk(
         &mut self,
         pages: &mut page::Allocator,
         vaddr: usize,
         length: usize,
         access: Access,
-    ) -> Result<(usize, usize), AccessError> {
-        let paddr = match self.translate_user(vaddr, access) {
-            Some(paddr) => paddr,
+    ) -> Result<(NonNull<u8>, usize), AccessError> {
+        let bytes = match self.translate_user(vaddr, access) {
+            Some(bytes) => bytes,
             None => {
                 self.resolve_fault(pages, vaddr, access)?;
                 self.translate_user(vaddr, access)
                     .expect("resolve_fault mapped the page with its region's permissions")
             }
         };
-        Ok((paddr, length.min(PAGE_SIZE - vaddr % PAGE_SIZE)))
+        Ok((bytes, length.min(PAGE_SIZE - vaddr % PAGE_SIZE)))
     }
 
-    /// The physical address `vaddr` maps to, if its page is a user page that allows `access`.
-    fn translate_user(&self, vaddr: usize, access: Access) -> Option<usize> {
+    /// The kernel's pointer to the byte `vaddr` maps to, if its page is a user page that allows
+    /// `access`.
+    fn translate_user(&self, vaddr: usize, access: Access) -> Option<NonNull<u8>> {
         let leaf = self.level0_entry(vaddr)?;
         let needed = PTE_VALID | PTE_USER | access.bits();
-        (leaf.0 & needed == needed).then(|| leaf.paddr() + vaddr % PAGE_SIZE)
+        (leaf.0 & needed == needed).then(|| leaf.page().map_addr(|page| page | (vaddr % PAGE_SIZE)))
     }
 
     /// The level 0 entry for `vaddr`, valid or not, if the tables above it exist.
@@ -777,7 +838,7 @@ impl AddressSpace {
         Some(unsafe { table.add(index(vaddr, 0)) })
     }
 
-    /// Points `satp` at this address space, which turns paging on if it was off.
+    /// Points `satp` at this address space.
     ///
     /// # Safety
     ///
@@ -788,7 +849,7 @@ impl AddressSpace {
     ///
     /// # Panics
     ///
-    /// If the hart does not support Sv39: `satp` then ignores the write.
+    /// If `satp` does not take the value.
     pub unsafe fn activate(&self) {
         // SAFETY: the caller guarantees it.
         unsafe { activate(self.satp()) };
@@ -796,7 +857,7 @@ impl AddressSpace {
 
     /// The value `activate` writes to `satp`.
     pub fn satp(&self) -> usize {
-        SATP_MODE_SV39 | self.root.addr().get() >> PAGE_SHIFT
+        SATP_MODE_SV39 | virtual_to_physical(self.root.addr().get()) >> PAGE_SHIFT
     }
 }
 
@@ -817,8 +878,8 @@ unsafe fn unshare(pages: &mut page::Allocator, slot: NonNull<Entry>) -> Result<(
         return Ok(());
     }
     let copy = pages.alloc().ok_or(OutOfMemory)?;
-    // SAFETY: both are whole pages of free RAM, identity-mapped, `copy` is new, and no reference
-    // to a user page exists. The space is one of the owners of `page`, and gives it up for
+    // SAFETY: both are whole pages of free RAM, mapped for the kernel, `copy` is new, and no
+    // reference to a user page exists. The space is one of the owners of `page`, and gives it up for
     // `copy`.
     unsafe {
         copy.copy_from_nonoverlapping(page, PAGE_SIZE);

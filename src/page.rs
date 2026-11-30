@@ -39,17 +39,19 @@ impl Allocator {
     }
 
     /// Takes every page between the kernel image and `ram_end`, except the ones that overlap
-    /// `reserved` and the first ones, which it keeps for its count of owners per page.
+    /// `reserved` and the first ones, which it keeps for its count of owners per page. Both are
+    /// kernel addresses, as `_free_ram_start` is.
     ///
     /// # Safety
     ///
     /// Must be called at most once. The range `_free_ram_start..ram_end` must be RAM that nothing
-    /// else uses, apart from `reserved`, and it must stay accessible at its physical address
-    /// (paging off, or identity-mapped) for as long as the allocator is used.
+    /// else uses, apart from `reserved`, and it must stay mapped at these addresses for as long
+    /// as the allocator is used.
     ///
     /// # Panics
     ///
-    /// If `reserved` overlaps those first pages, or if `_free_ram_start` is not a page boundary.
+    /// If `reserved` starts below the pages it hands out, as a physical address or one of those
+    /// first pages would, or if `_free_ram_start` is not a page boundary.
     pub unsafe fn new(ram_end: usize, reserved: Range<usize>) -> Self {
         let counts_start = (&raw const _free_ram_start).addr();
         assert!(
@@ -61,8 +63,8 @@ impl Allocator {
         let counts_size = ((end - counts_start) / PAGE_SIZE).next_multiple_of(PAGE_SIZE);
         let start = counts_start + counts_size;
         assert!(
-            reserved.end <= counts_start || start <= reserved.start,
-            "the reserved range overlaps the owner counts"
+            start <= reserved.start,
+            "the reserved range is below free RAM"
         );
         let counts = ptr::with_exposed_provenance_mut::<u8>(counts_start);
         // SAFETY: the caller guarantees that this RAM is unused and stays accessible, and no

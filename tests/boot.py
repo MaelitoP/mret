@@ -147,8 +147,13 @@ def boot(arguments, harts, machine, disk, expected, expects_takeover):
     if timed_out.is_set():
         return fail(f"no power-off after {TIMEOUT_SECONDS} s", output)
 
-    # Addresses depend on the size of the kernel image.
-    masked = re.sub(r"0x[0-9a-f]+", "0x?", compared)
+    # Addresses depend on the size of the kernel image. Those of the upper half of Sv39, where
+    # the kernel is, keep their first digits: the expected output says which values they are.
+    masked = re.sub(
+        r"0x[0-9a-f]+",
+        lambda found: "0xffffff?" if int(found[0], 16) >= 0xFFFFFFC000000000 else "0x?",
+        compared,
+    )
     if masked != expected:
         diff = difflib.unified_diff(
             expected.splitlines(keepends=True),

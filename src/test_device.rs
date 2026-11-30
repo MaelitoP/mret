@@ -16,8 +16,7 @@ pub enum ExitCode {
 
 /// # Safety
 ///
-/// `base` must be the address of the test device, and its register must be identity-mapped once
-/// paging is on.
+/// `base` must be the address the kernel maps the test device's register at.
 pub unsafe fn init(base: usize) {
     BASE.store(base, Ordering::Relaxed);
 }
@@ -34,7 +33,7 @@ pub fn power_off(code: ExitCode) -> ! {
     };
     let base = BASE.load(Ordering::Relaxed);
     if base != 0 {
-        // SAFETY: `init` set BASE to the test device, identity-mapped once paging is on.
+        // SAFETY: `init` set BASE to the address the test device is mapped at.
         unsafe { ptr::with_exposed_provenance_mut::<u32>(base).write_volatile(value) };
     }
     // QEMU only records a shutdown request, so the write returns.

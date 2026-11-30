@@ -1,15 +1,15 @@
 mret: kernel running in S-mode on hart 0
 device tree at 0x?: RAM 0x?..0x? (256 MiB), timebase 10000000 Hz
 uart at 0x?, plic at 0x?, test device at 0x?
-allocated pages at 0x? and 0x?
-freed 0x?, next allocation reuses 0x?
-paging on (Sv39, identity-mapped)
+allocated pages at 0xffffff? and 0xffffff?
+freed 0xffffff?, next allocation reuses 0xffffff?
+kernel address space on (Sv39, physical memory at 0xffffff?)
 hart 1 running in S-mode
 hart 2 running in S-mode
 hart 3 running in S-mode
-boxed 42 at 0x?
-freed the box, next box reuses 0x?
-vector of 100 squares at 0x?, sum 328350
+boxed 42 at 0xffffff?
+freed the box, next box reuses 0xffffff?
+vector of 100 squares at 0xffffff?, sum 328350
 a request above one page fails
 virtio block device at 0x?: interrupt source 8, 256 sectors
 filesystem: 8 files

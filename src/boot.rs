@@ -1,6 +1,7 @@
 use core::arch::naked_asm;
 
 use crate::hart;
+use crate::paging;
 
 const MSTATUS_MPP_MASK: usize = 0b11 << 11;
 const MSTATUS_MPP_S: usize = 0b01 << 11;
@@ -28,15 +29,15 @@ unsafe extern "C" fn _start() -> ! {
         "li t0, {max_harts}",
         "bgeu tp, t0, 6f",
         "bnez tp, 3f",
-        "la t0, _bss_start",
-        "la t1, _bss_end",
+        "lla t0, _bss_start",
+        "lla t1, _bss_end",
         "1:",
         "bgeu t0, t1, 2f",
         "sd zero, 0(t0)",
         "addi t0, t0, 8",
         "j 1b",
         "2:",
-        "la t0, {kmain}",
+        "lla t0, {kmain}",
         "j 4f",
         // wfi resumes on an interrupt enabled in mie whatever mstatus.MIE holds.
         "3:",
@@ -46,24 +47,33 @@ unsafe extern "C" fn _start() -> ! {
         "csrr t0, mip",
         "andi t0, t0, {mip_msip}",
         "beqz t0, 3b",
-        "la t0, {hart_main}",
+        "lla t0, {hart_main}",
         "4:",
+        // lla gives the address the image is loaded at, and S-mode runs at the one it is linked at.
+        "li t2, {physical_memory_offset}",
+        "add t0, t0, t2",
         "csrw mepc, t0",
         // An interrupt enabled in mie traps to mtvec from S-mode whatever mstatus.MIE holds.
         "csrw mie, zero",
         // Repeated addition: the release build's assembler rejects mul here.
-        "la sp, _stacks_start",
+        "lla sp, _stacks_start",
         "addi t0, tp, 1",
         "li t1, {hart_stacks_size}",
         "5:",
         "add sp, sp, t1",
         "addi t0, t0, -1",
         "bnez t0, 5b",
+        "add sp, sp, t2",
         "li t0, {mpp_mask}",
         "csrc mstatus, t0",
         "li t0, {mpp_s}",
         "csrs mstatus, t0",
-        "csrw satp, zero",
+        "lla t0, {boot_root}",
+        "srli t0, t0, {page_shift}",
+        "li t1, {satp_mode_sv39}",
+        "or t0, t0, t1",
+        "csrw satp, t0",
+        "sfence.vma",
         "li t0, {medeleg_all}",
         "csrw medeleg, t0",
         "li t0, {mideleg}",
@@ -99,5 +109,9 @@ unsafe extern "C" fn _start() -> ! {
         mcounteren_tm = const MCOUNTEREN_TM,
         menvcfg_stce = const MENVCFG_STCE,
         kmain = sym crate::kmain,
+        physical_memory_offset = const paging::PHYSICAL_MEMORY_OFFSET,
+        boot_root = sym paging::BOOT_ROOT,
+        page_shift = const paging::PAGE_SHIFT,
+        satp_mode_sv39 = const paging::SATP_MODE_SV39,
     )
 }
