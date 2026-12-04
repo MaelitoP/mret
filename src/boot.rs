@@ -24,8 +24,8 @@ const MIDELEG_STI: usize = 1 << 5;
 const MIDELEG_SEI: usize = 1 << 9;
 const MCOUNTEREN_TM: usize = 1 << 1;
 const MCOUNTEREN_IR: usize = 1 << 2;
-// Closed outside the benchmark kernel, so a stray rdinstret traps.
-const MCOUNTEREN_OPEN: usize = if cfg!(feature = "benchmark") {
+// Closed outside the kernels that read the counter, so a stray rdinstret traps.
+const MCOUNTEREN_OPEN: usize = if cfg!(any(feature = "benchmark", feature = "boot-instructions")) {
     MCOUNTEREN_TM | MCOUNTEREN_IR
 } else {
     MCOUNTEREN_TM

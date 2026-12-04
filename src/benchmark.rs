@@ -26,11 +26,7 @@ const LAST_FILE: &[u8] = b"harts";
 ///
 /// If another hart runs the kernel: the counter holds every hart's instructions.
 pub fn run(kernel_space: &KernelSpace, filesystem: &Filesystem) -> ! {
-    assert_eq!(
-        hart::online_count(),
-        1,
-        "the counter holds every hart's instructions"
-    );
+    assert_one_hart();
     for size in SIZES {
         // The two sizes must run the same code, not one loop specialised for each.
         let size = hint::black_box(size);
@@ -42,10 +38,31 @@ pub fn run(kernel_space: &KernelSpace, filesystem: &Filesystem) -> ! {
     test_device::power_off(test_device::ExitCode::Success)
 }
 
+/// Prints the instructions run since the machine's reset, and powers off. It must run under
+/// QEMU's `-icount`, before the shell reads any input.
+///
+/// # Panics
+///
+/// If another hart runs the kernel: the counter holds every hart's instructions.
+pub fn report_boot_instructions() -> ! {
+    assert_one_hart();
+    println!("boot instructions {}", instret());
+    test_device::power_off(test_device::ExitCode::Success)
+}
+
+fn assert_one_hart() {
+    assert_eq!(
+        hart::online_count(),
+        1,
+        "the counter holds every hart's instructions"
+    );
+}
+
 fn instret() -> usize {
     let count: usize;
     // Without `nomem`: the stores of the measured operation must stay on their side of the read.
-    // SAFETY: reads a counter, which `_start` opens to S-mode under the feature `benchmark`.
+    // SAFETY: reads a counter, which `_start` opens to S-mode under the features `benchmark` and
+    // `boot-instructions`.
     unsafe { asm!("rdinstret {}", out(reg) count, options(nostack, preserves_flags)) };
     count
 }

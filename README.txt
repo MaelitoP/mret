@@ -143,6 +143,13 @@ The kernel can also measure what its own operations cost (a page allocation, a h
 
 It fails when a count differs, and when an operation costs more than about twice as much at twice the size. After a change that is meant to move a count, the same commands with --update rewrite the committed counts.
 
+Another script fails when the kernel image, or the number of instructions the boot runs before the shell starts, is above a limit written in the script:
+
+    python3 tests/budget.py
+    python3 tests/budget.py --release
+
+After a change that is meant to make either one larger, raise the limit in tests/budget.py by hand.
+
 To debug the boot sequence, start QEMU paused and listening for GDB on port 1234:
 
     cargo qemu-gdb

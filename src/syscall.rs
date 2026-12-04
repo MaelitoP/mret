@@ -2,6 +2,7 @@ use abi::Error;
 use memory::paging::{AccessError, OutOfMemory};
 use mretfs::NAME_SIZE;
 
+use crate::benchmark;
 use crate::filesystem::{self, FILESYSTEM};
 use crate::page;
 use crate::process::Freed;
@@ -187,6 +188,9 @@ pub fn end_current(frame: &mut TrapFrame) -> Next {
         if !is_shell {
             println!("no process left, starting {SHELL}");
             let Err(error) = replace_program(SHELL.as_bytes(), frame) else {
+                if cfg!(feature = "boot-instructions") {
+                    benchmark::report_boot_instructions();
+                }
                 return Next::Resume;
             };
             println!("{SHELL}: {error}");
