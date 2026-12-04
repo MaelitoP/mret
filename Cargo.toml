@@ -17,6 +17,7 @@ mretfs = { path = "mretfs" }
 mretfs = { path = "mretfs" }
 
 [features]
+benchmark = []
 boot-test = []
 fault-kernel-stack-overflow = []
 

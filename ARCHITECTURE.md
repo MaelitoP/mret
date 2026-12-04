@@ -25,7 +25,7 @@ QEMU runs with `-bios none`, so no OpenSBI or other firmware runs first. mret do
    7. Points `satp` at `paging::BOOT_ROOT`, the boot page table, and runs `sfence.vma`. M-mode does not translate, so `_start` goes on at the addresses it was loaded at, and the `mret` lands in the upper half with paging already on: S-mode never runs at a physical address, and no mapping of the lower half is needed to get there.
    8. Sets `medeleg` so that every exception raised in S/U-mode goes to the S-mode handler (`stvec`) instead of M-mode.
    9. Sets `mideleg.SSI`, `mideleg.STI` and `mideleg.SEI` so that the supervisor software, timer and external interrupts also go to `stvec`.
-   10. Sets `mcounteren.TM` and `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction.
+   10. Writes `mcounteren` with `TM` alone and sets `menvcfg.STCE`, which let S-mode read `time` and program `stimecmp` (the Sstc extension). Without both, touching `stimecmp` in S-mode is an illegal instruction. Under the feature `benchmark` the value has `IR` as well, which lets S-mode read `instret` (see "Benchmarks"). The register is written whole, its reset value being unspecified, so any other kernel has that counter closed.
    11. Programs PMP entry 0 to give S/U-mode read/write/execute access to all physical memory. Without it, the first S-mode instruction fetch faults (`mcause = 1`).
    12. Runs `mret`. `a0` and `a1` are untouched, so they become `kmain`'s arguments; `hart_main` takes none. Both read the hart's id from `tp`.
 
@@ -745,6 +745,7 @@ Any access by the kernel outside these ranges, or against their permissions, rai
 
 | File | Role |
 |------|------|
+| `src/benchmark.rs` | The kernel of the feature `benchmark`: `run` (measures each operation, prints the counts, powers off), `instret` (the counter), `count_instructions` (what a closure costs), `measure_pages`, `measure_heap`, `measure_address_space` and `measure_disk` |
 | `src/boot.rs` | `_start`: M-mode entry of every hart, at the addresses the image is loaded at, where the harts other than 0 wait to be released, the boot page table in `satp`, the switch to S-mode in the upper half; the symbol `_physical_memory_offset` that `linker.ld` checks |
 | `src/main.rs` | `kmain`, `Platform` and `probe` (what the device tree says about the machine), `kernel_space` (the ranges the kernel maps, and with which permissions), `PROCESS_TEXTS` and `create_processes` (the two processes, from the file `user`), `mount_disk` (the block device, the filesystem and their demonstrations), the page and heap demonstrations, `overflow_kernel_stack` (the fault of the feature `fault-kernel-stack-overflow`), panic handler (interrupts off, the locks poisoned so that the other harts stop, print, halt; power-off with failure under `boot-test`) |
 | `src/hart.rs` | The harts: `id` (the hart that runs the caller), `MAX_HARTS`, `HART_STACKS_SIZE`, `trap_stack_top`, `kernel_stack_top` and `stack_guard` (where a hart's stacks are), `assert_stacks_reserved`, `publish_kernel_satp` and `kernel_satp` (the space a hart holds while it runs no process), `online_count` (the harts that run the kernel), `start_others` (hart 0 releases the other harts one by one), `hart_main` (where they arrive, before they run processes) and `halt` |
@@ -764,6 +765,8 @@ Any access by the kernel outside these ranges, or against their permissions, rai
 | `src/uart.rs` | NS16550A driver: `init`, polling byte output behind the `OUTPUT` lock, `println!`, `print_bytes` (bytes that need not be UTF-8), `print_from_panic` (without the lock), `handle_interrupt` (puts received bytes in the input buffer), `read_input` (takes them out) |
 | `src/test_device.rs` | QEMU's test device: `init`, and `power_off`, which ends the emulation with an exit code |
 | `tests/boot.py` | Boot test: runs the kernel under QEMU, types commands at the shell's prompt, checks the console output and the exit code; `--no-disk` runs it without the disk, `--no-filesystem` with a disk of zeroes, both of which leave the kernel no program to run, `--harts N` with N harts, one of which must then take a process over, `--no-aclint` on a machine without an SSWI, and `--fault kernel-stack-overflow` a kernel built to overflow its kernel stack, which must panic with the fault on the guard page |
+| `tests/benchmark.py` | Benchmark test: runs the kernel of the feature `benchmark` under QEMU, compares the instruction counts it prints with the baseline of the profile, exactly but for the two operations that sleep, and checks that no operation costs more than 2.1 times as much at twice the size; `--update` rewrites the baseline |
+| `tests/benchmark.debug.expected`, `tests/benchmark.release.expected` | The baselines: the lines the benchmark kernel prints, for each build |
 | `tests/boot.expected` | Console output the boot test expects with four harts, with every hexadecimal value masked: `0xffffff?` for an address of the upper half, `0x?` for any other |
 | `linker.ld` | Memory layout, where the image is loaded and where it is linked, and the `_text_start` / `_rodata_start` / `_data_start` / `_bss_*` / `_stacks_start` / `_stacks_end` / `_free_ram_start` symbols |
 | `build.rs` | Passes `linker.ld` to the linker, builds the programs of the `user` crate, writes the disk image `disk.img` in `OUT_DIR`, with the programs in it, and passes its path to the runner (`DISK_IMAGE`) |
@@ -786,7 +789,7 @@ Any access by the kernel outside these ranges, or against their permissions, rai
 | `.cargo/config.toml` | Default target, the runner (`tools/qemu.sh`), `cargo qemu-gdb` alias |
 | `tools/qemu.sh` | The runner: the QEMU command line (the machine with its ACLINT, the modern VirtIO transport), with the disk image `DISK_IMAGE` names, or the one `MRET_DISK` names |
 | `rust-toolchain.toml` | Pinned stable Rust, the bare-metal target, the components (`clippy`, `llvm-tools`, `rust-analyzer`, `rust-src`, `rustfmt`) |
-| `.github/workflows/ci.yml` | CI: format, lint and build checks, the host tests, then the boot test, on every push and pull request |
+| `.github/workflows/ci.yml` | CI: format, lint and build checks, the host tests, then the boot test and the benchmark test, on every push and pull request |
 
 ## Build pipeline
 
@@ -863,6 +866,41 @@ Of the filesystem, the boot test covers a valid image, a missing name and a bad 
 
 When the expected output changes, edit `tests/boot.expected` by hand.
 
+## Benchmarks
+
+`python3 tests/benchmark.py` boots a kernel that measures what its operations cost and fails unless the costs are the committed ones; `python3 tests/benchmark.py --release` does the same for the release build. The boot test and the host tests only check results: an `alloc` that walks a list, or a `fork` that copies what it used to share, passes them all.
+
+The unit is the instruction. The script runs QEMU with `-icount`, as the boot test does, and under it the counter `instret` holds the instructions QEMU has executed, which `rdinstret` reads. The same kernel then gives the same counts on every run, and on every host and version of QEMU but for a hart that sleeps (see below), so the comparison is exact, with no tolerance. `time` and `cycle` are not used: both are guest time, which QEMU also advances with the host clock while a hart sleeps in `wfi`, as it does during a disk read. Nothing is wall-clock time, and nothing says how fast the kernel is on hardware: a count only moves when the code that runs does.
+
+The benchmarks are in the kernel, behind the Cargo feature `benchmark`, since what they measure (the page allocator's global, the heap, the disk) only exists there:
+
+- `_start` writes `mcounteren` with `IR` under the feature, with a constant that tests `cfg!`: without it `rdinstret` is an illegal instruction in S-mode. No U-mode code runs in that kernel, which powers off before it creates a process.
+- `kmain` calls `benchmark::run` once the filesystem is mounted, in place of creating the processes. The call site tests `cfg!(feature = "benchmark")`, as for `boot-test`: the default build compiles and lints `src/benchmark.rs`, and its image holds none of it, nor any `rdinstret`. The boot is the same up to there, so the normal boot pays nothing.
+- `benchmark::run` measures each operation, prints one line per measurement, `benchmark NAME SIZE INSTRUCTIONS`, and powers off with success. It runs on hart 0 with `sstatus.SIE` clear, before the hart's timer is armed, so no trap lands in a measurement. The script gives the machine one hart, and `run` panics with more: under `-icount` the counter is QEMU's count for every hart, and with four the counts come out a little higher, with nothing to say so.
+
+`count_instructions` reads the counter (`instret`) before and after a closure. The read has no `nomem` option, so the compiler keeps the operation's stores between the two reads. A few instructions around the reads are counted with the operation. Each size goes through `hint::black_box`: the release build would otherwise compile one loop for each size, and the two counts of an operation would be those of different code.
+
+| Name | What is counted, at 256 and at 512 |
+|------|-----------------------------------|
+| `page_alloc`, `page_free` | that many `page::Allocator::alloc`, then as many `free`. Zeroing the page is nearly all of an `alloc`: about 1560 instructions of the 1612 a page costs in the release build |
+| `heap_alloc`, `heap_free` | that many `Box<u64>`, then their drop. A first pass that is not counted takes the pages, so no refill is measured |
+| `address_space_map_user` | that many `AddressSpace::map_user` in a new address space, each with its page, and the tables they need |
+| `address_space_fork` | `AddressSpace::fork` of that space |
+| `address_space_free` | `AddressSpace::free` of that space once its child is freed, so that every page goes back: `measure_address_space` asserts that the allocator has as many free pages as before |
+
+Two more are measured once, with a size of 1: `filesystem_find`, `Filesystem::find` of the last file of the table, which reads the table from the disk, and `block_read_sector`, one `virtio_block::read_sector`. A disk read waits for the device, and its count is still exact: the completion is only recorded by the interrupt's handler, which only runs after the `wfi`, so the hart executes the same instructions however long the device takes, as long as no byte reaches the console: the UART's interrupt would end the `wfi` once more. The script gives QEMU no input. What does change the count is QEMU's version: for each of these two, which sleep once, QEMU 10.2, CI's, counts 2 instructions more than QEMU 11.1, in the debug build, where every other count is the same on both. So the script allows them a margin of 2 instructions (`MARGINS`), and every other count none.
+
+The script checks two things:
+
+- the measurements are those of the baseline, `tests/benchmark.debug.expected` or `tests/benchmark.release.expected`, in the same order and to the instruction, but for the margin above. The two builds run different code, so there is one file per profile. A commit that changes a measured path changes the baseline with it: `python3 tests/benchmark.py --update` rewrites the file with the counts of the run, and the diff shows what the change costs. A new toolchain changes most counts at once;
+- an operation costs at most 2.1 times as much at 512 as at 256 (`MAX_GROWTH`). Every sized benchmark counts a whole batch, so a cost per item that does not depend on the size gives 2, less with what does not depend on the size, and one that grows with the size gives more: 4 when it is proportional. The limit is in the script and not in the baseline, so `--update` does not move it. The script fails when a sized operation has no count at twice its size, and `src/benchmark.rs` asserts that its second size is twice its first.
+
+Both were checked by hand, once: one statement added to `alloc` fails the comparison, in `page_alloc`, `address_space_map_user` and `address_space_fork`, and an `alloc` whose cost grows with the pages already allocated fails the limit, with 2.85 in the debug build and 2.31 in the release one. The limit has two blind spots, which only the comparison covers. Where a fixed cost per item is large, as zeroing is, a small growing one stays under 2.1: that is the second number. And where a batch has a cost that does not depend on its size, the ratio starts well under 2 and leaves that much room: 256 and 512 pages fit under one last-level table's parent, so the walk of the upper tables is such a cost, `address_space_fork` gives 1.70 in the debug build and 1.63 in the release one, `address_space_free` 1.46 and 1.57, and a growing term worth a fifth to a third of the cost at 256 would still pass. A third size, and the growth of the differences, would cancel that cost.
+
+The counts were the same after unrelated edits to another module, to `kmain` and to an unmeasured function of the `memory` crate: a count moves when its own path does. And the kernel built on macOS counts as the one CI builds on Linux: the baselines were written on the first.
+
+Not measured: a system call's round trip, which needs a counter open to U-mode and a program that reads it (a later step of the roadmap); a trap of any kind (the one trap S-mode returns from, a breakpoint, prints a line, so its count would be the console's); a refill of the heap; `exec` and the loader; anything with several harts.
+
 ## CI
 
 `.github/workflows/ci.yml` runs on every push and pull request, in one job on `ubuntu-26.04`:
@@ -885,6 +923,8 @@ When the expected output changes, edit `tests/boot.expected` by hand.
 16. `python3 tests/boot.py --harts 4 --no-aclint`
 17. `python3 tests/boot.py --fault kernel-stack-overflow`
 18. `python3 tests/boot.py --fault kernel-stack-overflow --release`
+19. `python3 tests/benchmark.py` (see "Benchmarks")
+20. `python3 tests/benchmark.py --release`
 
 The host tests come before the builds and QEMU's install: they are the fastest to fail.
 
@@ -931,6 +971,7 @@ The runner is pinned instead of `ubuntu-latest` so that neither the package name
 - `user/linker.ld` gives the programs' address as a number, which must be inside `user::SEGMENT_RANGE`. If it is not, `Elf::parse` refuses the program: `kmain` prints `user: segment outside the allowed addresses` and has no program to run.
 - The system call ABI is the `abi` crate: a change there rebuilds the kernel and the user programs together, and `build.rs` writes those programs to the disk image of that kernel. A disk from another build (through `MRET_DISK`) holds programs built against its own version of the ABI. A system call with a bad number or a bad address is not an exception: it returns an error to the process.
 - The boot test relies on the two processes of the boot exiting before the first timer interrupt of any hart, with a margin of about 0.76 second of guest time in the debug build with one hart and 0.57 with several (see "Boot test"). A longer `user` program, or a slower kernel path, can let hart 0's timer switch them between two lines, or let an idle hart take one of them, and change the order of their lines. So would a wake-up sent for them: `Scheduler::add` must not send one. Nothing is printed for the interrupt itself.
+- The benchmark test compares instruction counts exactly, so a change to a measured path (the page allocator, the heap, `map_user`, `fork`, `AddressSpace::free`, `Filesystem::find`, `virtio_block::read_sector`, and what they call: `SpinLock`, the PLIC, `trap::wait_for_interrupt`, `mretfs`) must come with its baselines, both profiles, rewritten by `tests/benchmark.py --update`. `benchmark::run` must stay where no trap can land and where one hart runs: an interrupt taken inside a measurement, or another hart's instructions, would be counted. Nothing but `src/benchmark.rs` may read `instret`: `_start` only opens it under the feature `benchmark`, and elsewhere the read is an illegal instruction.
 - The boot test's input must fit in the input buffer, 256 bytes, with what is not read yet: a byte that arrives when it is full is dropped, and the session would differ from one run to the next.
 - `sstatus.SIE` is never set, so interrupts only trap while U-mode runs, never in kernel code. Kernel code that waits for a device handles its interrupt without a trap, with `trap::wait_for_interrupt`: `uart::handle_interrupt` and `virtio_block::handle_interrupt` can therefore run from `kmain`, or later from a system call, and must not rely on a trap frame. `trap_entry` saves only integer registers. That is safe because `mstatus.FS` is Off after reset: a floating-point instruction would trap as illegal instead of corrupting state.
 - The UART's output is behind `OUTPUT`, held for a whole `print`, so the lines of two harts do not mix. A `Display` that prints or takes a lock inside a `println!` would do it with `OUTPUT` held. Every print happens with `sstatus.SIE` clear, in `kmain`, `hart_main` or the trap handler, so no line is interrupted by another on its own hart. Every print happens with `sstatus.SIE` clear in the idle loop too. The panic handler still calls `trap::disable_interrupts` before printing, so that it stays correct if kernel code later runs with interrupts on. `halt` clears `sie`: `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and a timer that is not armed again stays pending, so the hart would otherwise spin at full speed.
@@ -997,5 +1038,6 @@ T. Tests and CI (interleaved with the chapters above):
 
 - [x] Fault boot tests: a boot variant that must panic with a given cause, starting with the kernel stack overflow
 - [x] Host unit tests (`cargo test --workspace --target host-tuple`) for the logic that needs no hardware: Sv39 index and entry encoding, the page-table walk of `AddressSpace::free`, device tree parsing, ELF parsing (every `elf::Error`)
-- [ ] In-kernel benchmarks under QEMU's deterministic instruction counting, checked in CI: cost per operation against a committed baseline, and cost at N against 2N to catch a change of algorithmic complexity
+- [x] In-kernel benchmarks under QEMU's deterministic instruction counting, checked in CI: cost per operation against a committed baseline, and cost at N against 2N to catch a change of algorithmic complexity
 - [ ] Size budgets in CI: kernel image size and boot instruction count must stay under a committed limit
+- [ ] Benchmark of a system call's round trip from U-mode: `instret` open to U-mode in the benchmark kernel, and a program on its disk that reads it around a `yield`

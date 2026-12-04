@@ -25,3 +25,5 @@ jobs:
       - run: python3 tests/boot.py --harts 4 --no-aclint
       - run: python3 tests/boot.py --fault kernel-stack-overflow
       - run: python3 tests/boot.py --fault kernel-stack-overflow --release
+      - run: python3 tests/benchmark.py
+      - run: python3 tests/benchmark.py --release

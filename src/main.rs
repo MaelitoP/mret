@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod benchmark;
 mod boot;
 mod filesystem;
 mod hart;
@@ -232,6 +233,10 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     demonstrate_heap();
     let filesystem = mount_disk(platform.block_device.as_ref());
     *filesystem::FILESYSTEM.lock() = filesystem;
+    if cfg!(feature = "benchmark") {
+        let filesystem = filesystem.expect("the benchmarks need the disk and its filesystem");
+        benchmark::run(&kernel_space, &filesystem);
+    }
     let created = match filesystem {
         Some(filesystem) => create_processes(&kernel_space, &filesystem)
             .inspect_err(|error| println!("{FIRST_PROGRAM}: {error}"))

@@ -23,6 +23,13 @@ const MIDELEG_SSI: usize = 1 << 1;
 const MIDELEG_STI: usize = 1 << 5;
 const MIDELEG_SEI: usize = 1 << 9;
 const MCOUNTEREN_TM: usize = 1 << 1;
+const MCOUNTEREN_IR: usize = 1 << 2;
+// Closed outside the benchmark kernel, so a stray rdinstret traps.
+const MCOUNTEREN_OPEN: usize = if cfg!(feature = "benchmark") {
+    MCOUNTEREN_TM | MCOUNTEREN_IR
+} else {
+    MCOUNTEREN_TM
+};
 const MENVCFG_STCE: usize = 1 << 63;
 const MIE_MSIE: usize = 1 << 3;
 const MIP_MSIP: usize = 1 << 3;
@@ -87,8 +94,8 @@ unsafe extern "C" fn _start() -> ! {
         "li t0, {mideleg}",
         "csrw mideleg, t0",
         // S-mode needs both TM and STCE to access stimecmp, or it raises an illegal instruction.
-        "li t0, {mcounteren_tm}",
-        "csrs mcounteren, t0",
+        "li t0, {mcounteren_open}",
+        "csrw mcounteren, t0",
         "li t0, {menvcfg_stce}",
         "csrs menvcfg, t0",
         // S-mode cannot touch any memory until a PMP entry grants access.
@@ -114,7 +121,7 @@ unsafe extern "C" fn _start() -> ! {
         pmpcfg_tor_rwx = const PMPCFG_TOR_RWX,
         medeleg_all = const MEDELEG_ALL,
         mideleg = const MIDELEG_SSI | MIDELEG_STI | MIDELEG_SEI,
-        mcounteren_tm = const MCOUNTEREN_TM,
+        mcounteren_open = const MCOUNTEREN_OPEN,
         menvcfg_stce = const MENVCFG_STCE,
         kmain = sym crate::kmain,
         physical_memory_offset = const paging::PHYSICAL_MEMORY_OFFSET,
