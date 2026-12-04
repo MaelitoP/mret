@@ -1,8 +1,9 @@
 use core::arch::asm;
 
+use memory::paging::{Access, AccessError, AddressSpace, KernelSpace, OutOfMemory};
+
 use crate::filesystem::File;
 use crate::page;
-use crate::paging::{Access, AccessError, AddressSpace, KernelSpace, OutOfMemory};
 use crate::trap::TrapFrame;
 use crate::user;
 

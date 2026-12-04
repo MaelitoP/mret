@@ -1,11 +1,8 @@
-use core::arch::{asm, global_asm};
 use core::fmt;
 use core::mem;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
 
-use crate::Platform;
-use crate::hart;
 use crate::page::{self, PAGE_SIZE};
 
 const LEVELS: usize = 3;
@@ -15,10 +12,16 @@ pub const PAGE_SHIFT: usize = PAGE_SIZE.trailing_zeros() as usize;
 const PTE_PPN_SHIFT: usize = 10;
 // Sv39 virtual addresses are 39 bits, sign-extended: the lower half stops at bit 38.
 const LOWER_HALF_END: usize = 1 << 38;
+const UPPER_HALF_START: usize = LOWER_HALF_END.wrapping_neg();
 pub const SATP_MODE_SV39: usize = 8 << 60;
 /// Where the kernel sees physical memory: a kernel address is a physical address plus this, the
 /// start of the upper half of Sv39.
-pub const PHYSICAL_MEMORY_OFFSET: usize = LOWER_HALF_END.wrapping_neg();
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+pub const PHYSICAL_MEMORY_OFFSET: usize = UPPER_HALF_START;
+/// Off the kernel's target a table is wherever the host's allocator put it, and nothing maps it
+/// elsewhere.
+#[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
+pub const PHYSICAL_MEMORY_OFFSET: usize = 0;
 // User pages live under this root entry and kernel mappings never do, so a process shares the
 // kernel's tables without ever writing them.
 const USER_ROOT_INDEX: usize = 1;
@@ -45,12 +48,57 @@ const PTE_FLAGS: usize = (1 << PTE_PPN_SHIFT) - 1;
 // `share_user_pages` walks the two levels under the root with two loops.
 const _: () = assert!(LEVELS == 3);
 
-// `linker.ld` asserts that it links the image this far from where it is loaded.
-global_asm!(
-    ".global _physical_memory_offset",
-    ".set _physical_memory_offset, {offset}",
-    offset = const PHYSICAL_MEMORY_OFFSET,
-);
+/// What only a hart can do with page tables.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+mod arch {
+    use core::arch::asm;
+
+    pub fn satp() -> usize {
+        let satp: usize;
+        // SAFETY: reading `satp` changes nothing.
+        unsafe { asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack)) };
+        satp
+    }
+
+    pub fn flush_translations() {
+        // SAFETY: `sfence.vma` only drops this hart's cached translations.
+        unsafe { asm!("sfence.vma", options(nostack)) };
+    }
+
+    /// Writes `satp` and returns what it then holds.
+    ///
+    /// # Safety
+    ///
+    /// The next instruction and the stack must be mapped in the space `satp` names.
+    pub unsafe fn switch_satp(satp: usize) -> usize {
+        let active: usize;
+        // SAFETY: the caller guarantees the next instruction and the stack stay mapped.
+        unsafe {
+            asm!(
+                // A satp write does not order earlier page table stores before later translations.
+                "sfence.vma",
+                "csrw satp, {satp}",
+                "sfence.vma",
+                "csrr {active}, satp",
+                satp = in(reg) satp,
+                active = out(reg) active,
+                options(nostack),
+            );
+        }
+        active
+    }
+}
+
+/// Off the kernel's target no hart translates through these tables: no space is ever active, and
+/// nothing is cached.
+#[cfg(not(all(target_arch = "riscv64", target_os = "none")))]
+mod arch {
+    pub fn satp() -> usize {
+        0
+    }
+
+    pub fn flush_translations() {}
+}
 
 /// The address the kernel reaches physical address `paddr` at.
 ///
@@ -101,13 +149,7 @@ pub static BOOT_ROOT: BootRoot = {
     BootRoot(entries)
 };
 
-unsafe extern "C" {
-    static _text_start: [u8; 0];
-    static _rodata_start: [u8; 0];
-    static _data_start: [u8; 0];
-}
-
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permissions {
     Read,
     ReadWrite,
@@ -272,34 +314,16 @@ fn index(vaddr: usize, level: usize) -> usize {
 pub struct KernelSpace(AddressSpace);
 
 impl KernelSpace {
-    /// Maps the kernel image (text read/execute, rodata read-only, the rest read/write), the rest
-    /// of RAM, and the UART, PLIC, MSWI, SSWI and test device blocks of `platform`, each at its
-    /// physical address plus `PHYSICAL_MEMORY_OFFSET`. The guard page under each hart's kernel
-    /// stack stays unmapped.
-    pub fn new(pages: &mut page::Allocator, platform: &Platform) -> Result<Self, OutOfMemory> {
+    /// Maps each range of `mappings`, a range of physical addresses, at its address plus
+    /// `PHYSICAL_MEMORY_OFFSET`, for S-mode, with its permissions. Nothing is mapped afterwards.
+    pub fn new(
+        pages: &mut page::Allocator,
+        mappings: impl IntoIterator<Item = (Range<usize>, Permissions)>,
+    ) -> Result<Self, OutOfMemory> {
         let root = pages.alloc().ok_or(OutOfMemory)?.cast();
         let mut space = AddressSpace::with_root(root);
-        let text_start = virtual_to_physical((&raw const _text_start).addr());
-        let rodata_start = virtual_to_physical((&raw const _rodata_start).addr());
-        let data_start = virtual_to_physical((&raw const _data_start).addr());
-        space.direct_map(pages, text_start..rodata_start, Permissions::ReadExecute)?;
-        space.direct_map(pages, rodata_start..data_start, Permissions::Read)?;
-        let mut mapped_end = data_start;
-        for hart in 0..hart::MAX_HARTS {
-            let guard = hart::stack_guard(hart);
-            let guard = virtual_to_physical(guard.start)..virtual_to_physical(guard.end);
-            space.direct_map(pages, mapped_end..guard.start, Permissions::ReadWrite)?;
-            mapped_end = guard.end;
-        }
-        space.direct_map(pages, mapped_end..platform.ram.end, Permissions::ReadWrite)?;
-        let block_device = platform.block_device.as_ref().map(|device| &device.reg);
-        for mmio in [&platform.uart, &platform.plic, &platform.test_device]
-            .into_iter()
-            .chain(&platform.mswi)
-            .chain(&platform.sswi)
-            .chain(block_device)
-        {
-            space.direct_map(pages, mmio.clone(), Permissions::ReadWrite)?;
+        for (range, permissions) in mappings {
+            space.direct_map(pages, range, permissions)?;
         }
         Ok(Self(space))
     }
@@ -313,6 +337,7 @@ impl KernelSpace {
     /// # Panics
     ///
     /// As for `AddressSpace::activate`.
+    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     pub unsafe fn activate(&self) {
         // SAFETY: the caller guarantees it.
         unsafe { self.0.activate() };
@@ -334,21 +359,10 @@ impl KernelSpace {
 /// # Panics
 ///
 /// If `satp` does not take the value.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
 pub unsafe fn activate(satp: usize) {
-    let active: usize;
     // SAFETY: the caller guarantees the next instruction and the stack stay mapped.
-    unsafe {
-        asm!(
-            // A satp write does not order earlier page table stores before later translations.
-            "sfence.vma",
-            "csrw satp, {satp}",
-            "sfence.vma",
-            "csrr {active}, satp",
-            satp = in(reg) satp,
-            active = out(reg) active,
-            options(nostack),
-        );
-    }
+    let active = unsafe { arch::switch_satp(satp) };
     assert_eq!(active, satp, "satp did not switch to Sv39");
 }
 
@@ -447,8 +461,7 @@ impl AddressSpace {
         child.regions = self.regions.clone();
         let shared = self.share_user_pages(pages, &mut child);
         // This space may be the one `satp` holds, and its entries lost `W`.
-        // SAFETY: `sfence.vma` only drops this hart's cached translations.
-        unsafe { asm!("sfence.vma", options(nostack)) };
+        arch::flush_translations();
         if let Err(error) = shared {
             let page_count = child.page_count;
             assert_eq!(
@@ -559,8 +572,7 @@ impl AddressSpace {
         }
         // The hart may have cached the entry as it was. Not the form for one address: `map` may
         // have linked a new table, and that form only covers leaves.
-        // SAFETY: `sfence.vma` only drops this hart's cached translations.
-        unsafe { asm!("sfence.vma", options(nostack)) };
+        arch::flush_translations();
         Ok(())
     }
 
@@ -573,12 +585,13 @@ impl AddressSpace {
     ///
     /// If `satp` holds this space.
     pub fn free(self, pages: &mut page::Allocator) -> usize {
-        let active: usize;
-        // SAFETY: reading `satp` changes nothing.
-        unsafe { asm!("csrr {}, satp", out(reg) active, options(nomem, nostack)) };
         // After boot, `satp` only moves through `activate`, whose second `sfence.vma` flushes the
         // translations of the space it leaves.
-        assert_ne!(active, self.satp(), "free of the active address space");
+        assert_ne!(
+            arch::satp(),
+            self.satp(),
+            "free of the active address space"
+        );
         // SAFETY: the root is a whole page of initialized entries.
         let user_entry = unsafe { self.root.add(USER_ROOT_INDEX).read() };
         let mut freed = 1;
@@ -638,8 +651,7 @@ impl AddressSpace {
     /// # Panics
     ///
     /// If either address is not a page boundary, if `vaddr` is outside the user range for a user
-    /// mapping or below `PHYSICAL_MEMORY_OFFSET` for a kernel one, or if `vaddr` is already
-    /// mapped.
+    /// mapping or below the upper half for a kernel one, or if `vaddr` is already mapped.
     fn map(
         &mut self,
         pages: &mut page::Allocator,
@@ -658,7 +670,7 @@ impl AddressSpace {
                 "{vaddr:#x} is outside the user range"
             ),
             Privilege::Supervisor => assert!(
-                vaddr >= PHYSICAL_MEMORY_OFFSET,
+                vaddr >= UPPER_HALF_START,
                 "{vaddr:#x} is below the upper half"
             ),
         }
@@ -850,6 +862,7 @@ impl AddressSpace {
     /// # Panics
     ///
     /// If `satp` does not take the value.
+    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     pub unsafe fn activate(&self) {
         // SAFETY: the caller guarantees it.
         unsafe { activate(self.satp()) };
@@ -921,4 +934,171 @@ unsafe fn free_table(pages: &mut page::Allocator, table: NonNull<Entry>, level: 
     // SAFETY: the caller owns `table`, and nothing reads it again.
     unsafe { pages.free(table.cast()) };
     freed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::tests::allocator;
+
+    // The bits of an entry, as the privileged specification numbers them.
+    const V: usize = 1 << 0;
+    const R: usize = 1 << 1;
+    const W: usize = 1 << 2;
+    const X: usize = 1 << 3;
+    const U: usize = 1 << 4;
+    const A: usize = 1 << 6;
+    const D: usize = 1 << 7;
+    const RSW_LOW: usize = 1 << 8;
+
+    const PADDR: usize = 0x8020_3000;
+    const PADDR_PPN: usize = 0x80203 << 10;
+    const MIB: usize = 1 << 20;
+
+    fn kernel_space(pages: &mut page::Allocator) -> KernelSpace {
+        KernelSpace::new(pages, []).expect("the allocator holds a root")
+    }
+
+    fn pointer(addr: usize) -> NonNull<u8> {
+        NonNull::new(ptr::with_exposed_provenance_mut(addr)).expect("not address 0")
+    }
+
+    #[test]
+    fn index_takes_nine_bits_per_level_above_the_page_offset() {
+        let vaddr = 1 << 30 | 2 << 21 | 3 << 12 | 0x456;
+        assert_eq!([2, 1, 0].map(|level| index(vaddr, level)), [1, 2, 3]);
+        let last = (1 << 39) - 1;
+        assert_eq!([2, 1, 0].map(|level| index(last, level)), [511, 511, 511]);
+        assert_eq!(index(1 << 63 | vaddr, 2), 1);
+    }
+
+    #[test]
+    fn leaf_holds_the_page_number_and_the_flags_of_its_permissions() {
+        let cases = [
+            (Permissions::Read, Privilege::Supervisor, R),
+            (Permissions::ReadWrite, Privilege::Supervisor, R | W),
+            (Permissions::ReadExecute, Privilege::Supervisor, R | X),
+            (Permissions::Read, Privilege::User, R | U),
+            (Permissions::ReadWrite, Privilege::User, R | W | U),
+            (Permissions::ReadExecute, Privilege::User, R | X | U),
+        ];
+        for (permissions, privilege, flags) in cases {
+            let leaf = Entry::leaf(PADDR, permissions, privilege);
+            assert_eq!(leaf.0, PADDR_PPN | flags | A | D | V, "flags {flags:#x}");
+            assert_eq!(leaf.paddr(), PADDR);
+            assert!(leaf.is_valid() && !leaf.is_table());
+        }
+    }
+
+    #[test]
+    fn table_entry_holds_the_page_number_and_no_permission() {
+        let table = Entry::table(pointer(PADDR));
+        assert_eq!(table.0, PADDR_PPN | V);
+        assert!(table.is_valid() && table.is_table());
+        assert_eq!(table.child().addr().get(), PADDR);
+        assert!(!Entry(0).is_valid() && !Entry(0).is_table());
+    }
+
+    #[test]
+    fn copy_on_write_marks_a_writable_leaf_and_writable_at_restores_it() {
+        let writable = Entry::leaf(PADDR, Permissions::ReadWrite, Privilege::User);
+        let shared = writable.copy_on_write();
+        assert_eq!(shared.0, PADDR_PPN | R | U | A | D | V | RSW_LOW);
+        assert!(shared.is_copy_on_write());
+        assert_eq!(shared.copy_on_write().0, shared.0);
+
+        let read_only = Entry::leaf(PADDR, Permissions::Read, Privilege::User);
+        assert_eq!(read_only.copy_on_write().0, read_only.0);
+        assert!(!read_only.is_copy_on_write());
+
+        let copy = shared.writable_at(pointer(0x8020_5000));
+        assert_eq!(copy.0, 0x80205 << 10 | R | W | U | A | D | V);
+    }
+
+    #[test]
+    fn free_gives_up_the_root_the_tables_and_the_pages() {
+        let cases: [(&[usize], usize); 3] = [
+            (&[], 1),
+            (&[USER_START], 4),
+            (
+                &[
+                    USER_START,
+                    USER_START + PAGE_SIZE,
+                    USER_START + 2 * MIB,
+                    USER_END - PAGE_SIZE,
+                ],
+                9,
+            ),
+        ];
+        for (vaddrs, page_count) in cases {
+            let mut pages = allocator();
+            let kernel = kernel_space(&mut pages);
+            let free_before = pages.free_count();
+            let mut space = AddressSpace::process(&kernel, &mut pages).expect("a root");
+            for &vaddr in vaddrs {
+                space
+                    .map_user(&mut pages, vaddr, Permissions::ReadWrite)
+                    .expect("a page and its tables");
+            }
+            assert_eq!(space.page_count(), page_count);
+            assert_eq!(pages.free_count(), free_before - page_count);
+            assert_eq!(space.free(&mut pages), page_count);
+            assert_eq!(pages.free_count(), free_before);
+        }
+    }
+
+    #[test]
+    fn free_leaves_the_tables_shared_with_the_kernel() {
+        let mut pages = allocator();
+        let kernel = kernel_space(&mut pages);
+        let kernel_table = pages.alloc().expect("a page");
+        let kernel_page = pages.alloc().expect("a page");
+        let kernel_leaf = Entry::leaf(
+            virtual_to_physical(kernel_page.addr().get()),
+            Permissions::ReadWrite,
+            Privilege::Supervisor,
+        );
+        // SAFETY: the root and `kernel_table` are whole pages of entries that nothing else
+        // references.
+        unsafe {
+            let slot = kernel.0.root.add(UPPER_HALF_ROOT_INDEX);
+            slot.write(Entry::table(kernel_table));
+            kernel_table.cast::<Entry>().write(kernel_leaf);
+        }
+        let free_before = pages.free_count();
+        let mut space = AddressSpace::process(&kernel, &mut pages).expect("a root");
+        space
+            .map_user(&mut pages, USER_START, Permissions::Read)
+            .expect("a page and its tables");
+
+        assert_eq!(space.free(&mut pages), 4);
+        assert_eq!(pages.free_count(), free_before);
+        // SAFETY: the same entry as above.
+        let leaf = unsafe { kernel_table.cast::<Entry>().read() };
+        assert_eq!(leaf.0, kernel_leaf.0);
+    }
+
+    #[test]
+    fn free_returns_a_shared_page_with_its_last_owner() {
+        let mut pages = allocator();
+        let kernel = kernel_space(&mut pages);
+        let free_before = pages.free_count();
+        let mut parent = AddressSpace::process(&kernel, &mut pages).expect("a root");
+        for (vaddr, permissions) in [
+            (USER_START, Permissions::ReadExecute),
+            (USER_START + PAGE_SIZE, Permissions::ReadWrite),
+        ] {
+            parent
+                .map_user(&mut pages, vaddr, permissions)
+                .expect("a page and its tables");
+        }
+        let child = parent.fork(&mut pages).expect("a root and two tables");
+        assert_eq!(child.page_count(), 5);
+        assert_eq!(pages.free_count(), free_before - 8);
+
+        assert_eq!(child.free(&mut pages), 5);
+        assert_eq!(pages.free_count(), free_before - 5);
+        assert_eq!(parent.free(&mut pages), 5);
+        assert_eq!(pages.free_count(), free_before);
+    }
 }

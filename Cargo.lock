@@ -7,10 +7,28 @@ name = "abi"
 version = "0.1.0"
 
 [[package]]
+name = "device_tree"
+version = "0.1.0"
+
+[[package]]
+name = "elf"
+version = "0.1.0"
+dependencies = [
+ "memory",
+]
+
+[[package]]
+name = "memory"
+version = "0.1.0"
+
+[[package]]
 name = "mret"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "device_tree",
+ "elf",
+ "memory",
  "mretfs",
 ]
 

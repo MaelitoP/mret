@@ -4,10 +4,11 @@ use core::mem::offset_of;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{self, Ordering};
 
-use crate::device_tree::MmioDevice;
+use device_tree::MmioDevice;
+use memory::paging;
+
 use crate::lock::SpinLock;
 use crate::page::{self, PAGE_SIZE};
-use crate::paging;
 use crate::plic;
 use crate::trap;
 

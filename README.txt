@@ -132,6 +132,10 @@ The line of the hart comes at once, before or after the program's own, with whic
 
 To stop QEMU without the shell, press Ctrl-A, then X. QEMU uses a whole processor core while the shell waits at its prompt: a process cannot sleep yet, so the shell keeps asking for input.
 
+The parts of the kernel that need no hardware (the device tree and ELF parsers, the page tables, the filesystem's reader) have unit tests that run on the machine that builds, without QEMU. The target must be named, since the default one is the kernel's:
+
+    cargo test --workspace --target host-tuple
+
 To debug the boot sequence, start QEMU paused and listening for GDB on port 1234:
 
     cargo qemu-gdb

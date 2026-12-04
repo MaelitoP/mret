@@ -4,10 +4,11 @@ use core::ptr;
 use core::slice;
 use core::sync::atomic::{self, Ordering};
 
-use crate::elf::{self, Elf};
+use elf::Elf;
+use memory::paging::{self, AddressSpace, OutOfMemory, Permissions};
+
 use crate::filesystem::{self, File};
 use crate::page::{self, PAGE_SIZE};
-use crate::paging::{self, AddressSpace, OutOfMemory, Permissions};
 
 // A region per segment, and the stack's.
 const _: () = assert!(elf::MAX_SEGMENTS < paging::MAX_REGIONS);

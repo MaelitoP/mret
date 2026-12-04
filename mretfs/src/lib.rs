@@ -1,7 +1,9 @@
 //! The on-disk layout of the mret filesystem, shared by the kernel, which reads it, and the build
 //! script, which writes it. Every integer is little-endian.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+
+pub mod filesystem;
 
 use core::fmt;
 
@@ -29,7 +31,7 @@ const _: () = assert!(
         && SECTOR_SIZE.is_multiple_of(ENTRY_SIZE)
 );
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     BadMagic,
     UnsupportedVersion(u32),

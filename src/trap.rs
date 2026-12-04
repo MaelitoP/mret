@@ -2,9 +2,10 @@ use core::arch::{asm, global_asm, naked_asm};
 use core::mem::offset_of;
 use core::ptr;
 
+use memory::paging::Access;
+
 use crate::hart;
 use crate::page;
-use crate::paging::Access;
 use crate::plic;
 use crate::scheduler::{self, Next};
 use crate::sswi;

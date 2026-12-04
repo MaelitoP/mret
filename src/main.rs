@@ -4,14 +4,11 @@
 extern crate alloc;
 
 mod boot;
-mod device_tree;
-mod elf;
 mod filesystem;
 mod hart;
 mod heap;
 mod lock;
 mod page;
-mod paging;
 mod plic;
 mod process;
 mod scheduler;
@@ -27,11 +24,12 @@ mod virtio_block;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::hint;
+use core::iter;
 use core::ops::Range;
 use core::panic::PanicInfo;
 use device_tree::{DeviceTree, MmioDevice};
 use filesystem::Filesystem;
-use paging::KernelSpace;
+use memory::paging::{self, KernelSpace, OutOfMemory, Permissions};
 use process::Process;
 use uart::println;
 
@@ -43,6 +41,8 @@ const _: () = assert!(PROCESS_TEXTS.len() <= scheduler::MAX_PROCESSES);
 
 unsafe extern "C" {
     static _text_start: [u8; 0];
+    static _rodata_start: [u8; 0];
+    static _data_start: [u8; 0];
     static _free_ram_start: [u8; 0];
 }
 
@@ -103,6 +103,45 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
     })
 }
 
+/// Builds the kernel's address space: the kernel image (text read/execute, rodata read-only, the
+/// rest read/write), the rest of RAM, and the UART, PLIC, MSWI, SSWI and test device blocks and
+/// the block device's slot of `platform`. The guard page under each hart's kernel stack stays
+/// unmapped.
+fn kernel_space(
+    pages: &mut page::Allocator,
+    platform: &Platform,
+) -> Result<KernelSpace, OutOfMemory> {
+    let text_start = paging::virtual_to_physical((&raw const _text_start).addr());
+    let rodata_start = paging::virtual_to_physical((&raw const _rodata_start).addr());
+    let data_start = paging::virtual_to_physical((&raw const _data_start).addr());
+    let image = [
+        (text_start..rodata_start, Permissions::ReadExecute),
+        (rodata_start..data_start, Permissions::Read),
+    ];
+    let guards = (0..hart::MAX_HARTS).map(|index| {
+        let guard = hart::stack_guard(index);
+        paging::virtual_to_physical(guard.start)..paging::virtual_to_physical(guard.end)
+    });
+    let starts = iter::once(data_start).chain(guards.clone().map(|guard| guard.end));
+    let ends = guards
+        .map(|guard| guard.start)
+        .chain(iter::once(platform.ram.end));
+    let between_guards = starts
+        .zip(ends)
+        .map(|(start, end)| (start..end, Permissions::ReadWrite));
+    let block_device = platform.block_device.as_ref().map(|device| &device.reg);
+    let devices = [&platform.uart, &platform.plic, &platform.test_device]
+        .into_iter()
+        .chain(&platform.mswi)
+        .chain(&platform.sswi)
+        .chain(block_device)
+        .map(|mmio| (mmio.clone(), Permissions::ReadWrite));
+    KernelSpace::new(
+        pages,
+        image.into_iter().chain(between_guards).chain(devices),
+    )
+}
+
 extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     trap::init();
     // SAFETY: QEMU's reset code passes the address of the device tree it built for this machine,
@@ -136,10 +175,10 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     // tree blob uses it above the kernel image. `paging::BOOT_ROOT`, the kernel's address space
     // activated below and every process's space that shares its tables map free RAM at these
     // addresses, so it stays reachable for as long as `ALLOCATOR` is used.
-    *pages = unsafe { page::Allocator::new(ram_end, reserved) };
+    *pages =
+        unsafe { page::Allocator::new((&raw const _free_ram_start).addr()..ram_end, reserved) };
     demonstrate_pages(&mut pages);
-    let kernel_space =
-        KernelSpace::new(&mut pages, &platform).expect("free RAM holds the page tables");
+    let kernel_space = kernel_space(&mut pages, &platform).expect("free RAM holds the page tables");
     // SAFETY: `kernel_space` maps the kernel image, all of RAM except the guard page under each
     // hart's kernel stack, and the UART, PLIC, MSWI, SSWI and test device blocks and the block
     // device's slot, which is everything the kernel touches, where `paging::BOOT_ROOT` has them.
@@ -316,7 +355,7 @@ fn mount_disk(device: Option<&MmioDevice>) -> Option<Filesystem> {
         "virtio block device at {base:#x}: interrupt source {}, {sector_count} sectors",
         device.interrupt
     );
-    let filesystem = match Filesystem::mount(sector_count) {
+    let filesystem = match Filesystem::mount(filesystem::BlockDevice, sector_count) {
         Ok(filesystem) => {
             if let Err(error) = demonstrate_filesystem(&filesystem) {
                 println!("filesystem: {error}");

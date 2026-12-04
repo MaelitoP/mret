@@ -1,9 +1,9 @@
 use abi::Error;
+use memory::paging::{AccessError, OutOfMemory};
 use mretfs::NAME_SIZE;
 
 use crate::filesystem::{self, FILESYSTEM};
 use crate::page;
-use crate::paging::{AccessError, OutOfMemory};
 use crate::process::Freed;
 use crate::scheduler::{Next, SCHEDULER};
 use crate::test_device::{self, ExitCode};
@@ -15,38 +15,34 @@ const WRITE_BUFFER_SIZE: usize = 256;
 const READ_BUFFER_SIZE: usize = 256;
 const SHELL: &str = "shell";
 
-impl From<AccessError> for Error {
-    fn from(error: AccessError) -> Self {
-        match error {
-            AccessError::BadAddress => Self::BadAddress,
-            AccessError::OutOfMemory => Self::OutOfMemory,
-        }
+// Functions, not `From`: neither these errors nor `abi::Error` are this crate's.
+
+fn access_error(error: AccessError) -> Error {
+    match error {
+        AccessError::BadAddress => Error::BadAddress,
+        AccessError::OutOfMemory => Error::OutOfMemory,
     }
 }
 
-impl From<OutOfMemory> for Error {
-    fn from(_: OutOfMemory) -> Self {
-        Self::OutOfMemory
-    }
+fn out_of_memory(_: OutOfMemory) -> Error {
+    Error::OutOfMemory
 }
 
-impl From<filesystem::Error> for Error {
-    fn from(error: filesystem::Error) -> Self {
-        match error {
-            filesystem::Error::NotFound => Self::NotFound,
-            filesystem::Error::Format(_)
-            | filesystem::Error::TableOutsideDisk
-            | filesystem::Error::FileOutsideDisk
-            | filesystem::Error::ReadPastEnd
-            | filesystem::Error::Io(_) => Self::Io,
-        }
+fn filesystem_error(error: filesystem::Error) -> Error {
+    match error {
+        filesystem::Error::NotFound => Error::NotFound,
+        filesystem::Error::Format(_)
+        | filesystem::Error::TableOutsideDisk
+        | filesystem::Error::FileOutsideDisk
+        | filesystem::Error::ReadPastEnd
+        | filesystem::Error::Io(_) => Error::Io,
     }
 }
 
 impl From<user::Error> for Error {
     fn from(error: user::Error) -> Self {
         match error {
-            user::Error::File(error) => error.into(),
+            user::Error::File(error) => filesystem_error(error),
             user::Error::Format(_) => Self::NotExecutable,
             user::Error::OutOfMemory => Self::OutOfMemory,
         }
@@ -112,7 +108,8 @@ fn write(pointer: usize, length: usize) -> Result<usize, Error> {
     SCHEDULER
         .lock()
         .current_mut()
-        .read_user(&mut page::ALLOCATOR.lock(), pointer, bytes)?;
+        .read_user(&mut page::ALLOCATOR.lock(), pointer, bytes)
+        .map_err(access_error)?;
     uart::print_bytes(bytes);
     Ok(bytes.len())
 }
@@ -127,9 +124,13 @@ fn read(pointer: usize, length: usize) -> Result<usize, Error> {
     let mut scheduler = SCHEDULER.lock();
     let process = scheduler.current_mut();
     let mut pages = page::ALLOCATOR.lock();
-    process.prepare_write_user(&mut pages, pointer, bytes.len())?;
+    process
+        .prepare_write_user(&mut pages, pointer, bytes.len())
+        .map_err(access_error)?;
     let count = uart::read_input(bytes);
-    process.write_user(&mut pages, pointer, &bytes[..count])?;
+    process
+        .write_user(&mut pages, pointer, &bytes[..count])
+        .map_err(access_error)?;
     Ok(count)
 }
 
@@ -149,7 +150,8 @@ fn fork(frame: &TrapFrame) -> Result<usize, Error> {
     }
     let child = scheduler
         .current_mut()
-        .fork(&mut page::ALLOCATOR.lock(), frame)?;
+        .fork(&mut page::ALLOCATOR.lock(), frame)
+        .map_err(out_of_memory)?;
     // SAFETY: `fork` built it from the current process, which `add` or `replace_current`
     // vouches for.
     let child_number = unsafe { scheduler.add(child) };
@@ -218,7 +220,8 @@ fn exec(frame: &mut TrapFrame) -> Result<(), Error> {
     SCHEDULER
         .lock()
         .current_mut()
-        .read_user(&mut page::ALLOCATOR.lock(), frame.a0(), name)?;
+        .read_user(&mut page::ALLOCATOR.lock(), frame.a0(), name)
+        .map_err(access_error)?;
     replace_program(name, frame)
 }
 
@@ -232,7 +235,7 @@ fn exec(frame: &mut TrapFrame) -> Result<(), Error> {
 /// then unchanged, and every page the new program took was freed.
 fn replace_program(name: &[u8], frame: &mut TrapFrame) -> Result<(), Error> {
     let filesystem = FILESYSTEM.lock().ok_or(Error::NotFound)?;
-    let file = filesystem.find(name)?;
+    let file = filesystem.find(name).map_err(filesystem_error)?;
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index();
     let replacement = scheduler.current().replacement(

@@ -1,7 +1,15 @@
-use core::arch::naked_asm;
+use core::arch::{global_asm, naked_asm};
+
+use memory::paging;
 
 use crate::hart;
-use crate::paging;
+
+// `linker.ld` asserts that it links the image this far from where it is loaded.
+global_asm!(
+    ".global _physical_memory_offset",
+    ".set _physical_memory_offset, {offset}",
+    offset = const paging::PHYSICAL_MEMORY_OFFSET,
+);
 
 const MSTATUS_MPP_MASK: usize = 0b11 << 11;
 const MSTATUS_MPP_S: usize = 0b01 << 11;

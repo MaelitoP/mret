@@ -1,8 +1,9 @@
 use core::arch::asm;
 
+use memory::paging;
+
 use crate::hart;
 use crate::lock::SpinLock;
-use crate::paging;
 use crate::process::Process;
 use crate::sswi;
 use crate::timer;

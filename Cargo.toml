@@ -1,5 +1,5 @@
 [workspace]
-members = ["abi", "mretfs", "user"]
+members = ["abi", "device_tree", "elf", "memory", "mretfs", "user"]
 
 [package]
 name = "mret"
@@ -8,6 +8,9 @@ edition = "2024"
 
 [dependencies]
 abi = { path = "abi" }
+device_tree = { path = "device_tree" }
+elf = { path = "elf" }
+memory = { path = "memory" }
 mretfs = { path = "mretfs" }
 
 [build-dependencies]

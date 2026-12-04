@@ -4,8 +4,9 @@ use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use memory::paging;
+
 use crate::page::PAGE_SIZE;
-use crate::paging;
 use crate::plic;
 use crate::scheduler;
 use crate::sswi;

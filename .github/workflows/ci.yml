@@ -10,6 +10,8 @@ jobs:
       - run: rustup toolchain install
       - run: cargo fmt --check
       - run: cargo clippy --workspace -- -D warnings
+      - run: cargo clippy --workspace --tests --target host-tuple -- -D warnings
+      - run: cargo test --workspace --target host-tuple
       - run: cargo build
       - run: cargo build --release
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends qemu-system-riscv

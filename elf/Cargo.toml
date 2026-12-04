@@ -1,0 +1,11 @@
+[package]
+name = "elf"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doctest = false
+bench = false
+
+[dependencies]
+memory = { path = "../memory" }
