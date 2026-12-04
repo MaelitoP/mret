@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boots the kernel in QEMU and checks its console output and exit code.
 
-Usage: tests/boot.py [--harts N] [--no-aclint] [--no-disk | --no-filesystem] [cargo run options, such as --release]
+Usage: tests/boot.py [--harts N] [--no-aclint] [--no-disk | --no-filesystem | --fault NAME] [cargo run options, such as --release]
 
 With --harts N, QEMU runs N harts instead of one: each hart but the first must say that it reached
 the kernel, in order, up to the MAX_HARTS the kernel has stacks for, and one of the harts must
@@ -16,6 +16,11 @@ With --no-disk, QEMU runs without the disk: the kernel must say so in place of t
 lines and of everything after them, since it has no program to run. With --no-filesystem, the disk
 is as large but holds only zeroes: the kernel must say so in place of the filesystem's lines, and
 that it has no program to run in place of the processes' lines.
+
+With --fault NAME, the kernel is built to fault on purpose (the Cargo feature fault-NAME) and must
+panic: the output must be the usual one up to the place of the fault, then the panic of FAULTS, and
+the exit code must be the failure one. kernel-stack-overflow is the only NAME: hart 0 overflows its
+kernel stack once the kernel's address space is on.
 
 When the shell prompts, the script types COMMANDS, then KEY_AND_EXIT: with several harts, only once
 a hart has taken a process over.
@@ -50,6 +55,14 @@ NO_SSWI_LINE = "no riscv,aclint-sswi: an idle hart waits for its tick\n"
 # boot, at a known place. With several harts, a hart prints another whenever a fork wakes it, or
 # its tick comes, while a process is ready, which the program `harts` makes sure of.
 TAKEOVER_LINE = r"(?m)^hart \d+ runs process \d+\n"
+# What the kernel prints last before it faults, and everything after it.
+LINES_AFTER_KERNEL_SPACE = r"(?ms)(^kernel address space on [^\n]*\n).*"
+# The panic each fault must end in, after masking.
+FAULTS = {
+    "kernel-stack-overflow": "panicked at src/trap.rs:?:?:\n"
+    "unhandled trap on hart 0: store page fault (scause 0x?) at sepc 0xffffff?, "
+    "stval 0xffffff?, in the guard page of its kernel stack\n",
+}
 PROMPT = "\n> "
 # An empty line, and Enter as a terminal sends it.
 COMMANDS = "\nsecond\rmissing\nfaults\nfork\nharts\n"
@@ -80,12 +93,22 @@ def main():
     for hart in range(1, min(harts, MAX_HARTS)):
         hart_lines += f"hart {hart} running in S-mode\n"
     expected = replace(EXPECTED.read_text(), HART_LINES, hart_lines)
-    if "--no-disk" in arguments and "--no-filesystem" in arguments:
-        return fail("--no-disk and --no-filesystem exclude each other", "")
+    exclusive_options = {"--no-disk", "--no-filesystem", "--fault"}.intersection(arguments)
+    if len(exclusive_options) > 1:
+        return fail(f"{' and '.join(sorted(exclusive_options))} exclude each other", "")
+    if "--fault" in arguments:
+        index = arguments.index("--fault")
+        value = arguments[index + 1 : index + 2]
+        if not value or value[0] not in FAULTS:
+            return fail(f"--fault takes one of: {', '.join(FAULTS)}", "")
+        name = value[0]
+        del arguments[index : index + 2]
+        expected = replace(expected, LINES_AFTER_KERNEL_SPACE, r"\g<1>" + FAULTS[name])
+        return boot(arguments, harts, machine, None, expected, False, name)
     if "--no-disk" in arguments:
         arguments.remove("--no-disk")
         expected = replace(expected, LINES_FROM_BLOCK_DEVICE, NO_DISK_LINES)
-        return boot(arguments, harts, machine, "none", expected, False)
+        return boot(arguments, harts, machine, "none", expected, False, None)
     if "--no-filesystem" in arguments:
         arguments.remove("--no-filesystem")
         expected = replace(expected, FILESYSTEM_LINES, NO_FILESYSTEM_LINE)
@@ -93,8 +116,8 @@ def main():
         with tempfile.NamedTemporaryFile() as disk:
             disk.write(bytes(DISK_SIZE))
             disk.flush()
-            return boot(arguments, harts, machine, disk.name, expected, False)
-    return boot(arguments, harts, machine, None, expected, harts > 1)
+            return boot(arguments, harts, machine, disk.name, expected, False, None)
+    return boot(arguments, harts, machine, None, expected, harts > 1, None)
 
 
 def replace(expected, lines, line):
@@ -104,12 +127,13 @@ def replace(expected, lines, line):
     return expected
 
 
-def boot(arguments, harts, machine, disk, expected, expects_takeover):
+def boot(arguments, harts, machine, disk, expected, expects_takeover, fault):
     environment = dict(os.environ)
     environment.pop(DISK_VARIABLE, None)
     if disk is not None:
         environment[DISK_VARIABLE] = disk
-    command = ["cargo", "run", "--features", "boot-test", *arguments]
+    features = "boot-test" if fault is None else f"boot-test,fault-{fault}"
+    command = ["cargo", "run", "--features", features, *arguments]
     # -icount ties guest time to executed instructions, so the two processes of the boot exit
     # before the first timer tick switches between them, whatever the host's speed, but for the
     # waits on the disk: see "Boot test" in ARCHITECTURE.md.
@@ -154,6 +178,7 @@ def boot(arguments, harts, machine, disk, expected, expects_takeover):
         lambda found: "0xffffff?" if int(found[0], 16) >= 0xFFFFFFC000000000 else "0x?",
         compared,
     )
+    masked = re.sub(r"(?m)^(panicked at [^:\n]+):\d+:\d+:$", r"\1:?:?:", masked)
     if masked != expected:
         diff = difflib.unified_diff(
             expected.splitlines(keepends=True),
@@ -163,8 +188,9 @@ def boot(arguments, harts, machine, disk, expected, expects_takeover):
         )
         reason = f"unexpected console output (exit code {process.returncode})\n"
         return fail(reason + "".join(diff), output)
-    if process.returncode != 0:
-        return fail(f"exit code {process.returncode}, expected 0", output)
+    exit_code = 0 if fault is None else 1
+    if process.returncode != exit_code:
+        return fail(f"exit code {process.returncode}, expected {exit_code}", output)
     print("boot test: ok")
     return 0
 

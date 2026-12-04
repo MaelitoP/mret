@@ -15,6 +15,7 @@ mretfs = { path = "mretfs" }
 
 [features]
 boot-test = []
+fault-kernel-stack-overflow = []
 
 [[bin]]
 name = "mret"

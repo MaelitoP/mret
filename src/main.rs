@@ -26,6 +26,7 @@ mod virtio_block;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::hint;
 use core::ops::Range;
 use core::panic::PanicInfo;
 use device_tree::{DeviceTree, MmioDevice};
@@ -149,6 +150,9 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
         "kernel address space on (Sv39, physical memory at {:#x})",
         paging::PHYSICAL_MEMORY_OFFSET
     );
+    if cfg!(feature = "fault-kernel-stack-overflow") {
+        overflow_kernel_stack();
+    }
     timer::init(platform.timebase_frequency);
     // SAFETY: the device tree describes this machine, and `kernel_space` maps `platform.plic`.
     unsafe { plic::init(paging::physical_to_virtual(platform.plic.start)) };
@@ -205,6 +209,20 @@ extern "C" fn kmain(_hart_id: usize, dtb: usize) -> ! {
     // kernel's address space, and nothing in this frame is used again: `kernel_space` has no
     // destructor, and its tables stay.
     unsafe { scheduler::run() }
+}
+
+/// Each call keeps a frame far smaller than the guard page, so the first store past the stack
+/// lands in it.
+fn overflow_kernel_stack() {
+    let local = 0u8;
+    assert!(
+        (&raw const local).addr() >= hart::stack_guard(hart::id()).start,
+        "the kernel stack overflowed without a fault"
+    );
+    // An opaque pointer, and not in tail position: the call could otherwise become a loop.
+    let recurse: fn() = hint::black_box(overflow_kernel_stack);
+    recurse();
+    hint::black_box(&local);
 }
 
 fn demonstrate_pages(pages: &mut page::Allocator) {

@@ -207,8 +207,9 @@ macro_rules! csr_read {
 }
 
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
+    let hart = hart::id();
     assert!(
-        hart::id() < hart::MAX_HARTS,
+        hart < hart::MAX_HARTS,
         "tp does not hold a hart id in the trap handler"
     );
     let scause = csr_read!("scause");
@@ -253,11 +254,18 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
             assert_current_address_space();
             user_page_fault(frame, scause, stval)
         }
-        _ => panic!(
-            "unhandled trap: {} (scause {scause:#x}) at sepc {:#x}, stval {stval:#x}",
-            describe(scause),
-            frame.sepc
-        ),
+        _ => {
+            let place = if hart::stack_guard(hart).contains(&stval) {
+                ", in the guard page of its kernel stack"
+            } else {
+                ""
+            };
+            panic!(
+                "unhandled trap on hart {hart}: {} (scause {scause:#x}) at sepc {:#x}, stval {stval:#x}{place}",
+                describe(scause),
+                frame.sepc
+            )
+        }
     };
     match next {
         Next::Resume => {}
