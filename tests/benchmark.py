@@ -4,7 +4,8 @@ instructions, with the committed baseline.
 
 Usage: tests/benchmark.py [--update] [--release]
 
-The kernel prints one line per measurement, `benchmark NAME SIZE INSTRUCTIONS`, and powers off.
+The kernel and its program print one line per measurement, `benchmark NAME SIZE INSTRUCTIONS`, and
+the kernel powers off.
 The counts must be those of tests/benchmark.debug.expected, or of tests/benchmark.release.expected
 with --release, to the instruction: QEMU counts instructions under -icount, so the same kernel
 gives the same counts. The operations of MARGINS, which sleep, may differ by that much. And an
@@ -13,7 +14,8 @@ twice or at half that SIZE, and must not cost more than MAX_GROWTH times as much
 whatever the baseline says.
 
 With --update, the baseline is rewritten with the counts of this run instead of compared with
-them, unless the growth check fails.
+them, unless the growth check fails or the run lacks a measurement of the baseline: to drop one,
+delete its line from the baseline first.
 """
 
 import difflib
@@ -29,9 +31,10 @@ DISK_VARIABLE = "MRET_DISK"
 PREFIX = "benchmark "
 # A cost per item that does not depend on the size gives at most 2; the rest is margin.
 MAX_GROWTH = 2.1
-# How far from the baseline a count may be. These operations wait for the disk in `wfi`, once
-# each, and QEMU 10.2 counts 2 instructions more than QEMU 11.1 for a hart that sleeps and wakes.
-MARGINS = {"filesystem_find": 2, "block_read_sector": 2}
+# How far from the baseline a count may be. These operations wait for the disk in `wfi`, once per
+# sector, and QEMU 10.2 counts 2 instructions more than QEMU 11.1 for a hart that sleeps and wakes.
+# The table is two sectors.
+MARGINS = {"filesystem_find": 4, "block_read_sector": 2}
 
 
 def main():
@@ -73,12 +76,17 @@ def main():
         return fail("the kernel measured nothing", output)
     counts, problems = parse(lines)
     problems += growth_problems(counts)
+    expected = baseline.read_text().splitlines(keepends=True) if baseline.exists() else []
     if update := "--update" in options:
+        problems += [
+            f"{name} at {size} is in the baseline and was not measured"
+            for name, size in parse(expected)[0]
+            if (name, size) not in counts
+        ]
         if not problems:
             baseline.write_text("".join(lines))
             print(f"benchmark test: wrote {baseline.relative_to(ROOT)}")
     else:
-        expected = baseline.read_text().splitlines(keepends=True) if baseline.exists() else []
         if not matches(counts, parse(expected)[0]):
             diff = difflib.unified_diff(expected, lines, baseline.name, "measured")
             problems.append(

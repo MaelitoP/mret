@@ -41,3 +41,8 @@ bench = false
 name = "harts"
 test = false
 bench = false
+
+[[bin]]
+name = "round_trip"
+test = false
+bench = false

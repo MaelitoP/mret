@@ -176,16 +176,16 @@ fn exit(frame: &mut TrapFrame) -> Next {
 
 /// Ends this hart's process and frees its memory: `frame` becomes the state of the next ready
 /// one, or the hart is left without a process when the others all run on other harts. The last
-/// process is replaced with the shell instead, unless it is the shell or the shell cannot be
-/// loaded: the kernel then powers off without freeing it, since `satp` still holds its address
-/// space.
+/// process is replaced with the shell instead, unless it is the shell, the kernel is the
+/// benchmark's, where a shell would wait for input for ever, or the shell cannot be loaded: the
+/// kernel then powers off without freeing it, since `satp` still holds its address space.
 pub fn end_current(frame: &mut TrapFrame) -> Next {
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index();
     let Ok((exited, next)) = scheduler.exit_current(frame) else {
         let is_shell = scheduler.current().is_shell();
         drop(scheduler);
-        if !is_shell {
+        if !is_shell && !cfg!(feature = "benchmark") {
             println!("no process left, starting {SHELL}");
             let Err(error) = replace_program(SHELL.as_bytes(), frame) else {
                 if cfg!(feature = "boot-instructions") {

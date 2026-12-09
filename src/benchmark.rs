@@ -16,8 +16,10 @@ use crate::virtio_block;
 /// pointers must fit in one page, the most the heap serves.
 const SIZES: [usize; 2] = [256, 512];
 const _: () = assert!(SIZES[1] == 2 * SIZES[0] && SIZES[1] * size_of::<usize>() <= PAGE_SIZE);
+/// The program that counts a system call's round trip, which only this kernel's disk holds.
+pub const PROGRAM: &str = "round_trip";
 /// The last entry of the table `build.rs` writes: `find` reads every entry before it.
-const LAST_FILE: &[u8] = b"harts";
+const LAST_FILE: &[u8] = PROGRAM.as_bytes();
 
 /// It must run under QEMU's `-icount`, with `sstatus.SIE` clear: the counter is then the
 /// instructions of the operation and of nothing else.
@@ -25,7 +27,7 @@ const LAST_FILE: &[u8] = b"harts";
 /// # Panics
 ///
 /// If another hart runs the kernel: the counter holds every hart's instructions.
-pub fn run(kernel_space: &KernelSpace, filesystem: &Filesystem) -> ! {
+pub fn run(kernel_space: &KernelSpace, filesystem: &Filesystem) {
     assert_one_hart();
     for size in SIZES {
         // The two sizes must run the same code, not one loop specialised for each.
@@ -35,7 +37,6 @@ pub fn run(kernel_space: &KernelSpace, filesystem: &Filesystem) -> ! {
         measure_address_space(kernel_space, size);
     }
     measure_disk(filesystem);
-    test_device::power_off(test_device::ExitCode::Success)
 }
 
 /// Prints the instructions run since the machine's reset, and powers off. It must run under

@@ -136,7 +136,7 @@ The parts of the kernel that need no hardware (the device tree and ELF parsers, 
 
     cargo test --workspace --target host-tuple
 
-The kernel can also measure what its own operations cost (a page allocation, a heap allocation, a fork, a disk read), in instructions, which QEMU counts exactly. A script boots a kernel built for that and compares the counts with the committed ones, for the debug build or the release one:
+The kernel can also measure what its own operations cost (a page allocation, a heap allocation, a fork, a disk read, a system call from a program and back), in instructions, which QEMU counts exactly. A script boots a kernel built for that and compares the counts with the committed ones, for the debug build or the release one:
 
     python3 tests/benchmark.py
     python3 tests/benchmark.py --release

@@ -35,9 +35,18 @@ use process::Process;
 use uart::println;
 
 const MIB: usize = 1 << 20;
-const FIRST_PROGRAM: &str = "user";
-// One process per entry, which writes it.
-const PROCESS_TEXTS: [&str; 2] = ["hello from process 0\n", "hello from process 1\n"];
+const FIRST_PROGRAM: &str = if cfg!(feature = "benchmark") {
+    benchmark::PROGRAM
+} else {
+    "user"
+};
+// One process per entry, with the entry as its text. The benchmark's program must be the only
+// process.
+const PROCESS_TEXTS: &[&str] = if cfg!(feature = "benchmark") {
+    &[""]
+} else {
+    &["hello from process 0\n", "hello from process 1\n"]
+};
 const _: () = assert!(PROCESS_TEXTS.len() <= scheduler::MAX_PROCESSES);
 
 unsafe extern "C" {

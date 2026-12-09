@@ -12,5 +12,6 @@ benchmark heap_free 512 440362
 benchmark address_space_map_user 512 1596942
 benchmark address_space_fork 512 696038
 benchmark address_space_free 512 297642
-benchmark filesystem_find 1 34260
+benchmark filesystem_find 1 46956
 benchmark block_read_sector 1 9436
+benchmark system_call_yield 1 3714

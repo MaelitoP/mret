@@ -23,10 +23,11 @@ fn main() {
     let faults = fs::read(programs.join("faults")).unwrap();
     let fork = fs::read(programs.join("fork")).unwrap();
     let harts = fs::read(programs.join("harts")).unwrap();
+    let round_trip = fs::read(programs.join("round_trip")).unwrap();
     let truncated = user
         .get(..TRUNCATED_SIZE)
         .expect("the segments of user start on its file's second page");
-    write_disk_image(&[
+    let mut files = vec![
         ("hello.txt", HELLO),
         ("user", &user),
         ("second", &second),
@@ -35,7 +36,13 @@ fn main() {
         ("faults", &faults),
         ("fork", &fork),
         ("harts", &harts),
-    ]);
+    ];
+    // Last, and on the benchmark kernel's disk only: it reads a counter that is closed to U-mode
+    // in every other kernel.
+    if env::var_os("CARGO_FEATURE_BENCHMARK").is_some() {
+        files.push(("round_trip", &round_trip));
+    }
+    write_disk_image(&files);
 }
 
 fn write_disk_image(files: &[(&str, &[u8])]) {
