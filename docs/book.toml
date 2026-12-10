@@ -1,0 +1,11 @@
+[book]
+title = "mret"
+description = "How a small RISC-V operating system in Rust boots and runs, from the first instruction."
+language = "en"
+
+[output.html]
+site-url = "/mret/"
+git-repository-url = "https://github.com/MaelitoP/mret"
+no-section-label = true
+additional-css = ["theme/figures.css"]
+additional-js = ["theme/mermaid-init.js"]

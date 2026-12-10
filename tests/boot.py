@@ -136,7 +136,7 @@ def boot(arguments, harts, machine, disk, expected, expects_takeover, fault):
     command = ["cargo", "run", "--features", features, *arguments]
     # -icount ties guest time to executed instructions, so the two processes of the boot exit
     # before the first timer tick switches between them, whatever the host's speed, but for the
-    # waits on the disk: see "Boot test" in ARCHITECTURE.md.
+    # waits on the disk.
     # -m is not QEMU's default 128M, so the kernel must read the RAM size from the device tree.
     command += ["--", "-icount", "shift=7", "-m", "256M", "-smp", str(harts), *machine]
     process = subprocess.Popen(
