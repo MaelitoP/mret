@@ -1,29 +1,29 @@
 # Device tree
 
-QEMU describes the machine in a flattened device tree, a binary blob it places in RAM. Its reset code passes the blob’s address in `a1`, and `_start` leaves that register alone so it arrives as `kmain`’s second argument.
+QEMU puts a flattened device tree (DTB) in RAM and passes its address in `a1`. `_start` leaves `a1` alone, so the address arrives as the second argument to `kmain`.
 
-The kernel reads everything that depends on the machine from the blob: the RAM range, the timer frequency, the device addresses, the disk’s interrupt source, and the number of harts. Booting with `-m 256M` or `-smp 4` needs no rebuild.
+mret reads the RAM range, timer frequency, hart count, device addresses, and disk interrupt source from the tree. You can boot with `-m 256M` or `-smp 4` without rebuilding the kernel.
 
 ## Blob layout
 
-The blob starts with a 40-byte header of big-endian 32-bit words. It holds a magic number (`0xd00dfeed`), the total size, the version, and the offset and size of two blocks.
+The DTB starts with a 40-byte header made up of big-endian 32-bit words. The header includes the magic number (`0xd00dfeed`), the total size, the format version, and the offsets and sizes of the structure and strings blocks.
 
 | Block | Contents |
 |---|---|
-| Structure | A stream of tokens describing nodes and their properties |
-| Strings | The property names, NUL-terminated, referenced by offset |
+| Structure | Tokens that describe nodes and their properties |
+| Strings | NUL-terminated property names, referenced by offset |
 
-| Token | Followed by |
+| Token | What follows |
 |---|---|
-| `BEGIN_NODE` | The node’s name |
-| `PROP` | The value’s length, the offset of the property’s name in the strings block, and the value |
-| `END_NODE` | Nothing |
-| `NOP` | Nothing |
-| `END` | Nothing; it closes the block |
+| `BEGIN_NODE` | The node name |
+| `PROP` | The value length, the property name’s offset in the strings block, and the value |
+| `END_NODE` | No payload |
+| `NOP` | No payload |
+| `END` | No payload. Marks the end of the structure block. |
 
-Names and values are padded to 4 bytes. All of a node’s properties come before its first child.
+Node names and property values are padded to a multiple of four bytes. A node’s properties come before its children.
 
-Decompiled, the part of QEMU’s tree that describes RAM and the UART looks like this (abridged):
+Here’s the part of QEMU’s tree that describes RAM and the UART, with unrelated properties removed.
 
 ```dts
 / {
@@ -48,15 +48,15 @@ Decompiled, the part of QEMU’s tree that describes RAM and the UART looks like
 };
 ```
 
-A `reg` value is a list of 32-bit cells. The parent’s `#address-cells` and `#size-cells` say how many cells make up the address and the size. Here both are 2, so RAM starts at `0x8000_0000` and is `0x800_0000` bytes long, or 128 MiB.
+A `reg` property stores address and size pairs as 32-bit values called cells. The parent’s `#address-cells` and `#size-cells` tell the parser how many cells to read for each. Both are `2` here, so the first two cells in the memory node give the base address, `0x8000_0000`, and the next two give the size, `0x0800_0000` bytes (128 MiB).
 
 ## Parsing in place
 
-The `device_tree` crate walks the blob where QEMU put it and allocates nothing. It runs before the page allocator exists, since the allocator needs the RAM range from the tree.
+The page allocator needs the RAM range before it can start. The `device_tree` crate therefore reads the blob in place and allocates nothing.
 
-`DeviceTree::from_addr` is the only unsafe code in the parser. It reads the header to get the size, then builds one byte slice. Everything after that goes through checked slice accesses, so a malformed blob returns an `Error`.
+`DeviceTree::from_addr` is the parser’s only unsafe entry point. The caller must provide an address that is valid for both the header read and the full size declared in the header. Once the parser has a slice, it uses checked reads and returns an `Error` if it encounters malformed data.
 
-From `device_tree/src/lib.rs`:
+From `device_tree/src/lib.rs`
 
 ```rust
 pub unsafe fn from_addr(addr: usize) -> Result<Self, Error> {
@@ -66,9 +66,9 @@ pub unsafe fn from_addr(addr: usize) -> Result<Self, Error> {
 }
 ```
 
-`Nodes::next_node` returns the nodes one at a time, parents first. A `Node` is a name, a depth, and a position in the structure block. `Node::property` scans the node’s properties each time it’s called.
+`Nodes::next_node` visits parents before their children. A `Node` holds its name, depth, and position in the structure block. `Node::property` scans that node’s properties on each call.
 
-To decode `reg`, the walk has to remember the cell counts of every open node. It keeps them in an array of 16 levels. QEMU’s tree nests 5 deep.
+To decode a node’s `reg`, the parser needs its parent’s cell counts. It keeps those counts in a fixed array, one entry per open node. QEMU’s tree is five levels deep. The parser supports up to 16 and returns `Error::TooDeep` if it runs out of room.
 
 ```rust
 Token::BeginNode(name) => {
@@ -86,27 +86,25 @@ Token::BeginNode(name) => {
 }
 ```
 
-The walk is a loop over that array. A recursive version would use stack in proportion to the depth of a tree the kernel doesn’t control, and at this point the guard pages aren’t in place yet.
-
-The crate reads a slice and touches no hardware, so it also builds for the host. Its unit tests run there against hand-built blobs.
+The fixed array bounds stack use before stack guard pages are in place. The parser only needs a byte slice, so its unit tests run on the host with hand-built blobs.
 
 ## What the kernel reads
 
-`probe` in `src/main.rs` runs the lookups and returns a `Platform` struct that `kmain` keeps on its stack.
+`probe` in `src/main.rs` looks up the devices and returns a `Platform` struct that `kmain` keeps on its stack.
 
-| Field | Node on QEMU `virt` | Matched by |
+| Field | Node on QEMU `virt` | How `probe` finds it |
 |---|---|---|
 | `uart` | `/soc/serial@10000000` | `compatible` contains `ns16550a` |
 | `test_device` | `/soc/test@100000` | `compatible` contains `sifive,test0` |
 | `ram` | `/memory@80000000` | `device_type` is `memory` |
-| `timebase_frequency` | `/cpus` | Name and depth |
-| `hart_count` | `/cpus/cpu@0` and its siblings | `device_type` is `cpu` |
+| `timebase_frequency` | `/cpus` | Node name and depth |
+| `hart_count` | `/cpus/cpu@0` and its siblings | Counts nodes whose `device_type` is `cpu` |
 | `plic` | `/soc/interrupt-controller@c000000` | `compatible` contains `riscv,plic0` |
-| `mswi` | `/soc/mswi@2000000`, or `/soc/clint@2000000` | `compatible` contains `riscv,aclint-mswi`, or else `sifive,clint0` |
+| `mswi` | `/soc/mswi@2000000` or `/soc/clint@2000000` | Looks for `riscv,aclint-mswi`, then falls back to `sifive,clint0` |
 | `sswi` | `/soc/sswi@2f00000`, if present | `compatible` contains `riscv,aclint-sswi` |
-| `block_device` | One of `/soc/virtio_mmio@10001000` to `@10008000`, if any | `compatible` contains `virtio,mmio` and the slot’s registers identify a block device |
+| `block_device` | `/soc/virtio_mmio@10001000` through `/soc/virtio_mmio@10008000` | Finds `virtio,mmio` nodes and reads their registers to identify a block device |
 
-The tree lists all eight VirtIO slots whether or not a device sits behind them. For those, `probe` passes a closure that reads two registers of each slot and keeps the first one that holds a disk.
+QEMU lists all eight VirtIO MMIO slots, including empty ones. `probe` reads two registers per slot and takes the first block device it finds.
 
 ```rust
 let uart = tree.mmio("ns16550a")?;
@@ -118,17 +116,17 @@ let block_device = tree.mmio_device("virtio,mmio", |slot| {
 })?;
 ```
 
-The order matters. Until `uart::init` runs, there is no console and `print` drops its output. So `probe` looks up the UART first and sets it up immediately, then the test device that powers QEMU off, then the rest. An error before the UART is found panics silently.
+`probe` sets up the UART first so it can print errors from later lookups. A panic before `uart::init` is silent. The test device comes next and lets the kernel shut down QEMU.
 
 ## Trade-offs
 
-- **Passes.** Each lookup walks the tree from the start, so `probe` makes about ten passes over a blob of a few kilobytes. Linux unflattens the blob into a tree of structs once and queries that. mret has no allocator at this point and runs the lookups once.
-- **Coverage.** The parser handles what QEMU `virt` produces. It ignores `ranges`, so a child’s `reg` is taken as a physical address, which is right under `/soc`. It uses the first entry of the first memory node. It counts the `cpu` nodes and assumes their IDs are `0..count`. It doesn’t follow `interrupt-parent`.
-- **Hardcoded values.** The load and link addresses of the image stay in `linker.ld`. The UART’s interrupt source and the numbering of the PLIC contexts are constants in `src/plic.rs`, though the tree has both.
-- **Trust.** The parser can check that a blob is well formed. It can’t check that the tree describes the machine it’s running on. A wrong `reg` makes a driver write to that address, which is why every driver’s `init` is `unsafe`.
+- **Repeated scans.** Each lookup starts at the beginning of the blob. Boot takes about ten passes over a few kilobytes, with no allocation. Linux builds an in-memory tree that it can query later.
+- **QEMU’s layout.** The parser ignores `ranges` and treats device `reg` addresses as physical addresses, which works for these nodes under QEMU’s `/soc`. It uses the first range in the first memory node, assumes hart IDs are contiguous from zero, and skips `interrupt-parent`.
+- **Fixed values.** The kernel’s load and link addresses live in `linker.ld`. The UART interrupt source and PLIC context numbering are constants in `src/plic.rs`, even though the tree describes both.
+- **Trust.** The parser checks the blob’s structure. It relies on QEMU for the hardware addresses. A bad `reg` can send a driver’s MMIO write to the wrong address, so driver initialization is `unsafe`.
 
 ## References
 
-- The Devicetree Specification defines the blob format in chapter 5 and the standard properties (`reg`, `compatible`, `#address-cells`) in chapter 2. [Devicetree Specification](https://www.devicetree.org/specifications/)
-- QEMU can write the tree it generates with `-machine virt,dumpdtb=virt.dtb`, and `dtc -I dtb -O dts virt.dtb` decompiles it. [QEMU `virt` documentation](https://www.qemu.org/docs/master/system/riscv/virt.html)
-- Linux’s early parser scans the flat blob before memory allocation works, then unflattens it. [Linux `drivers/of/fdt.c`](https://github.com/torvalds/linux/blob/master/drivers/of/fdt.c)
+- Chapter 5 covers the binary format. Chapter 2 covers properties such as `reg`, `compatible`, and `#address-cells`. [Devicetree Specification](https://www.devicetree.org/specifications/)
+- To inspect QEMU’s tree, boot with `-machine virt,dumpdtb=virt.dtb` and run `dtc -I dtb -O dts virt.dtb`. [QEMU `virt` documentation](https://www.qemu.org/docs/master/system/riscv/virt.html)
+- Linux scans the flat blob during early boot and later builds an in-memory tree. [Linux `drivers/of/fdt.c`](https://github.com/torvalds/linux/blob/master/drivers/of/fdt.c)

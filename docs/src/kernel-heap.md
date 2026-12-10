@@ -1,18 +1,18 @@
 # Kernel heap
 
-The page allocator only deals in 4 KiB pages. Most of what the kernel wants to allocate is much smaller: a process descriptor, a buffer, a vector of a few entries.
+The page allocator hands out 4 KiB pages. The kernel often needs less than that for a process descriptor, a small buffer, or a few entries in a `Vec`.
 
-`src/heap.rs` registers a `#[global_allocator]`. That links Rust’s `alloc` crate, so kernel code can use `Box` and `Vec`. The heap takes whole pages from the page allocator and cuts them into blocks.
+The heap in `src/heap.rs` splits pages into smaller blocks. It’s registered as Rust’s `#[global_allocator]`, so kernel code can use `Box` and `Vec` from `alloc`.
 
 ## Size classes
 
-The heap has 10 classes of blocks, each twice the size of the previous one.
+The heap has ten size classes. Each block is twice the size of the one in the previous class.
 
 | Class | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Block size in bytes | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 |
 
-The smallest block is 8 bytes because a free block has to hold a pointer to the next one. A request goes to the class that fits the larger of its size and its alignment, rounded up to a power of two.
+The allocator takes the larger of the requested size and alignment, then rounds up to a power of two. The minimum is 8 bytes, enough for a free block to hold a pointer to the next one.
 
 ```rust
 fn class_of(layout: Layout) -> Option<usize> {
@@ -25,21 +25,23 @@ fn class_of(layout: Layout) -> Option<usize> {
 }
 ```
 
-Each class has its own free list, threaded through the free blocks the same way the page allocator threads its list through free pages.
+Each class has its own free list. Like the page allocator, the heap stores the links in the free memory itself.
 
 ## Allocating and freeing
 
 ```mermaid
 flowchart TD
-    request["alloc(layout)"] --> fits{"Fits in a page?"}
+    request["alloc(layout)"] --> fits{"Size and alignment fit in one page?"}
     fits -->|"No"| null["Return null"]
-    fits -->|"Yes"| empty{"Class list empty?"}
-    empty -->|"No"| pop["Pop a block"]
-    empty -->|"Yes"| page["Take a page and carve it into blocks"]
-    page --> pop
+    fits -->|"Yes"| empty{"Free list empty?"}
+    empty -->|"No"| pop["Take a block from the list"]
+    empty -->|"Yes"| page{"Page available?"}
+    page -->|"No"| null
+    page -->|"Yes"| refill["Split the page into blocks"]
+    refill --> pop
 ```
 
-When a class runs out, the heap takes one page and carves it into blocks of that class. Pages are aligned to 4096 bytes, so every block ends up aligned to its own size. That covers any alignment up to the block size without storing a header.
+When a free list is empty, the heap takes a page and splits it into blocks for that class. The page starts on a 4 KiB boundary, and each block size divides 4 KiB evenly. That gives every block an address aligned to its own size.
 
 ```rust
 unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -57,30 +59,28 @@ unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 }
 ```
 
-`dealloc` gets the layout back from the caller, so it recomputes the class and pushes the block on that list. The heap stores nothing per allocation.
+The caller passes the original `Layout` to `dealloc`. The heap uses it to find the class and puts the block back on that list. Allocated blocks need no header.
 
 ## Limits
 
 | Situation | Result |
 |---|---|
-| Request above 4 KiB, in size or alignment | Null pointer |
-| No page left | Null pointer |
-| Null pointer returned to `Box::new` or `Vec::push` | Panic through `handle_alloc_error` |
-| Null pointer returned to `Vec::try_reserve` | An `Err` the caller can handle |
+| Size or alignment exceeds 4 KiB | The allocator returns null |
+| The class needs a refill and the page allocator is out of pages | The allocator returns null |
+| An allocation fails in `Box::new` or `Vec::push` | The failure goes through `handle_alloc_error` |
+| An allocation fails in `Vec::try_reserve` | The caller gets an `Err` |
 
-A `Vec` in the kernel can never grow past 4096 bytes. One of `kmain`’s demos checks that a `try_reserve_exact` of one page plus a byte fails.
-
-Pages never go back to the page allocator, and a block never changes class. Memory freed in the 64-byte class is only reused for 64-byte requests.
+A heap-backed `Vec` can use at most one page for its buffer. One of the demos in `kmain` calls `try_reserve_exact` for 4097 bytes and checks that it fails.
 
 ## Trade-offs
 
-- **Wasted space.** Rounding up to a power of two wastes up to half of each block. A 65-byte request takes 128 bytes. Linux’s slab allocator adds classes between the powers of two and dedicated caches for common structs.
-- **No large allocations.** The limit follows from the page allocator, which can’t return adjacent pages. Linux has `vmalloc`, which maps scattered pages at contiguous virtual addresses.
-- **Pages kept forever.** A burst of allocations in one class leaves that class holding its pages for good. Returning a page would mean finding out that all its blocks are free, which needs a count per page. The kernel’s allocations are few and long-lived, so I left it out.
-- **One lock.** The heap’s lock is held across a refill, which takes the page allocator’s lock inside it. The order is always heap first, then pages.
+- **Rounding.** A 65-byte request takes a 128-byte block. Linux’s slab allocator uses additional size classes between powers of two and dedicated caches for common types.
+- **One page per allocation.** The page allocator hands out individual pages, so the heap caps each allocation at 4 KiB. Linux’s `vmalloc` can map separate physical pages into one contiguous virtual range.
+- **Pages stay with their class.** A burst of small allocations can leave a class holding pages it rarely uses again. To return a page, the heap would need to track when all its blocks are free. The kernel makes few allocations, and most are long-lived, so I left that out.
+- **One heap lock.** All classes share a lock. A refill takes the page allocator’s lock while holding it, so the order is always heap first, then pages.
 
 ## References
 
-- The Rust documentation defines what a global allocator must guarantee. [`GlobalAlloc`](https://doc.rust-lang.org/core/alloc/trait.GlobalAlloc.html) · [`handle_alloc_error`](https://doc.rust-lang.org/alloc/alloc/fn.handle_alloc_error.html)
-- Philipp Oppermann walks through bump, linked-list, and fixed-size block allocators for a Rust kernel. The last one is close to this heap. [Writing an OS in Rust: Allocator Designs](https://os.phil-opp.com/allocator-designs/)
-- Jeff Bonwick’s paper introduced the slab allocator that Linux’s is descended from. [The Slab Allocator: An Object-Caching Kernel Memory Allocator](https://www.usenix.org/legacy/publications/library/proceedings/bos94/bonwick.html)
+- Rust documents the global allocator contract and how allocation failures are handled. [`GlobalAlloc`](https://doc.rust-lang.org/core/alloc/trait.GlobalAlloc.html) · [`handle_alloc_error`](https://doc.rust-lang.org/alloc/alloc/fn.handle_alloc_error.html)
+- Philipp Oppermann walks through three allocator designs for a Rust kernel. The fixed-size block allocator is close to this one. [Writing an OS in Rust: Allocator Designs](https://os.phil-opp.com/allocator-designs/)
+- Jeff Bonwick’s paper introduces the slab allocator. [The Slab Allocator: An Object-Caching Kernel Memory Allocator](https://www.usenix.org/legacy/publications/library/proceedings/bos94/bonwick.html)

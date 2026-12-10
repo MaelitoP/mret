@@ -1,26 +1,24 @@
 # Scheduler
 
-There are more processes than harts. The scheduler decides which process each hart runs and moves a hart from one process to the next.
+The scheduler decides what each hart runs when several processes are ready. mret uses round-robin scheduling. A timer interrupt or a call to `yield` gives another process a turn. When a process exits, the scheduler picks what to run next.
 
-mret’s scheduler is round-robin. Every process gets a turn in order, and a turn ends on a timer tick, a `yield`, or the process’s end.
+## The process table
 
-## The table
+`src/scheduler.rs` defines `scheduler::SCHEDULER`, a static protected by a spinlock. It holds eight process slots and a `current` entry for each hart.
 
-`scheduler::SCHEDULER` is a static behind a spinlock (`src/scheduler.rs`). It holds an array of 8 process slots and, for each hart, the index of the process it’s running.
-
-| State of a process | How the table shows it |
+| State | How it appears in the table |
 |---|---|
-| Running | Some hart’s `current` names its slot |
-| Ready | Its slot is full and no hart names it |
-| Gone | Its slot is `None` |
+| Running | A hart’s `current` points to the slot |
+| Ready | The slot contains a process and no hart is running it |
+| Empty | The slot is `None` |
 
-A process’s index is its number in the console output. When it exits, its slot becomes empty and the next `fork` reuses the number.
+The console uses the slot index as the process number. Once a process exits, a later `fork` can reuse that number.
 
-One rule holds whenever the lock is released: each hart’s `satp` holds the address space of the process `current` names for it, or the kernel’s address space if it names none. Every method that changes `current` moves `satp` before it returns.
+When the scheduler lock is released, each hart’s `satp` must match its `current` entry. A hart with no current process uses the kernel’s address space. A scheduler method that changes `current` updates `satp` before it returns.
 
-## Switching
+## Switching processes
 
-On a timer tick or a `yield`, the trap handler calls `switch` with the trap frame on the stack.
+On a timer interrupt or `yield`, the trap handler passes the frame on the stack to `switch`.
 
 ```rust
 pub fn switch(&mut self, frame: &mut TrapFrame) {
@@ -33,39 +31,25 @@ pub fn switch(&mut self, frame: &mut TrapFrame) {
 }
 ```
 
-`next_ready` looks for the first ready process after the current slot, wrapping around. If none is ready, the hart keeps its process and nothing is copied.
-
-Otherwise the switch is three steps.
-
-| Step | Effect |
-|---|---|
-| Suspend | Copy the frame from the stack into the outgoing process |
-| Resume | Write `satp` with the incoming process’s root table |
-| | Copy the incoming process’s saved frame onto the stack |
-
-The trap handler then returns as it would after any trap. It restores the registers from the frame, and `sret` lands in the other process.
+`next_ready` starts after the current slot and wraps around the table. If it finds no ready process, the hart keeps running the current one and leaves the frame alone.
 
 ```mermaid
-flowchart LR
-    a["Process A in U-mode"] -->|"Timer interrupt"| save["trap_entry saves A's registers in a frame"]
-    save --> switch["switch: store the frame in A, load B's frame, write satp"]
-    switch --> restore["trap_return restores registers from the frame"]
-    restore -->|"sret"| b["Process B in U-mode"]
+flowchart TD
+    trap["Trap entry saves A's registers"] --> suspend["Save the frame in process A"]
+    suspend --> resume["Activate B's address space and load B's frame"]
+    resume --> restore["Trap return restores B's registers"]
+    restore -->|"sret"| user["Process B runs in U-mode"]
 ```
 
-## Copying frames, not switching stacks
+## One kernel stack per hart
 
-Most kernels give each process its own kernel stack and switch by changing the stack pointer. mret has one kernel stack per hart and copies the 256-byte frame.
+mret reuses the hart’s kernel stack and swaps the 256-byte trap frame at the end of the trap. By the time the assembly restores the registers, the Rust handler has returned and its stack frames are gone.
 
-That works because a switch only happens at the end of a trap handler. By then the handler’s own stack frames are gone. Nothing of the outgoing process is left on the kernel stack except the trap frame, and that has been copied out.
+A system call that slept halfway through would need to keep its stack frames while another process used the hart. mret’s system calls run to completion. xv6 gives each process a kernel stack so it can switch away in the middle of a system call and resume it later.
 
-The limit shows up with a process that has to wait in the middle of a system call. Its kernel stack frames would have to survive while another process traps onto the same stack. That’s why no system call in mret blocks.
+## Idle harts
 
-## The idle loop
-
-`scheduler::run` is where a hart goes when it has no process. `kmain` and `hart_main` end with it, and the trap handler calls it when the hart’s last process exits while the others are running elsewhere.
-
-It resets `sp` to the top of the hart’s kernel stack, abandoning whatever was there, and loops.
+`kmain` and `hart_main` end by calling `scheduler::run`. The trap handler also goes there when the current process exits and all remaining processes are running on other harts. `run` resets `sp` to the top of the hart’s kernel stack and enters the idle loop.
 
 ```rust
 extern "C" fn idle() -> ! {
@@ -82,33 +66,30 @@ extern "C" fn idle() -> ! {
 }
 ```
 
-`claim_ready` names the first ready process as this hart’s and activates its address space. With a process, the hart drops to U-mode and never comes back to this loop iteration. Without one, it sleeps in `wfi`.
+`claim_ready` takes the first ready process, records it in `current`, and activates its address space. The lock guard drops at the end of that statement. This matters because `enter_user` never returns to release it.
 
-The lock guard is dropped at the end of the `claim_ready` statement, before `enter_user`. That function never returns, so a guard still alive there would hold the lock forever.
+If there’s no ready process, the hart waits in `wfi`. Its timer, a device interrupt routed to it, or a software interrupt sent by another hart after `fork` can wake it.
 
-Three things wake a sleeping hart: its own timer, a device interrupt routed to it, or a software interrupt from another hart that just forked.
+## When a process exits
 
-## When a process ends
+`exit_current` removes the process from its slot and discards its frame. What happens next depends on what’s left in the table.
 
-`exit_current` takes the process out of its slot without saving its frame, and tells the trap handler what the hart should do next.
-
-| Situation | Result |
+| Remaining processes | What the hart does |
 |---|---|
-| Another process is ready | The hart resumes it, as in `switch` |
-| The others all run on other harts | The hart switches to the kernel’s address space and idles |
-| No other process exists | Nothing changes; the caller loads the shell or powers off |
+| At least one is ready | Switches to it and restores its frame |
+| All are running on other harts | Activates the kernel’s address space and idles |
+| None | Leaves the next step to the caller, which loads the shell or powers off |
 
 ## Trade-offs
 
-- **Round-robin.** Every process is equal. Nothing favors a process that just received input over one that’s computing. Linux’s scheduler tracks how much processor time each task has had and picks the one furthest behind.
-- **A one-second quantum.** Combined with round-robin, an interactive program can wait several seconds behind busy ones. It makes the switches easy to follow on the console.
-- **No sleeping.** The shell at an idle prompt polls and yields in a loop, so QEMU uses a full host core doing nothing. A `read` that sleeps could work without per-process kernel stacks if the call restarts: rewind `sepc` to the `ecall`, mark the process as waiting, and resume it when a byte arrives.
-- **One global table.** Every switch on every hart takes the same lock and scans the same array. Linux gives each processor its own run queue and balances between them.
-- **No affinity.** A process runs on whichever hart takes it next and loses its warm caches each time it moves.
+- **Round-robin with a one-second turn.** The scheduler treats all ready processes alike. An interactive program can wait several seconds behind busy ones. I picked a long interval so the switches are easy to follow on the console.
+- **No sleeping state.** At an idle prompt, the shell polls for input and calls `yield` in a loop. It stays runnable, so QEMU can still use a full host core. A blocking `read` could work with the existing stacks by marking the process as waiting, rewinding `sepc` to the `ecall`, and retrying the call when a byte arrives.
+- **One global table.** Every hart takes the same lock and scans the same eight slots. Linux uses per-CPU run queues and balances work across them.
+- **No hart affinity.** A ready process can run on any hart. If it moves, it may have to warm up that hart’s caches again.
 
 ## References
 
-- *Operating Systems: Three Easy Pieces* covers scheduling policies from round-robin to multi-level feedback queues. [Scheduling: Introduction](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched.pdf) · [Multiprocessor Scheduling](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched-multi.pdf)
-- The xv6 book’s scheduling chapter describes the other design: a kernel stack per process and a `swtch` routine that changes stack pointers. [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf), chapter 7 · [xv6 `kernel/swtch.S`](https://github.com/mit-pdos/xv6-riscv/blob/riscv/kernel/swtch.S)
-- Stephen Marz builds a round-robin scheduler on the machine timer. [The Adventures of OS, chapter 8](https://osblog.stephenmarz.com/ch8.html)
-- The Linux documentation describes EEVDF, its current scheduler. [EEVDF Scheduler](https://docs.kernel.org/scheduler/sched-eevdf.html)
+- *Operating Systems: Three Easy Pieces* covers round-robin and scheduling across CPUs. [Scheduling: Introduction](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched.pdf) · [Multiprocessor Scheduling](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched-multi.pdf)
+- Chapter 7 of the xv6 book explains how `swtch` switches between per-process kernel stacks. [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf) · [xv6 `kernel/swtch.S`](https://github.com/mit-pdos/xv6-riscv/blob/riscv/kernel/swtch.S)
+- Stephen Marz builds a round-robin scheduler using the machine timer. [The Adventures of OS, chapter 8](https://osblog.stephenmarz.com/ch8.html)
+- The Linux documentation explains how EEVDF chooses among runnable tasks. [EEVDF Scheduler](https://docs.kernel.org/scheduler/sched-eevdf.html)

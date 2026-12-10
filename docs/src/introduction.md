@@ -39,7 +39,7 @@ Type `second`, `fork`, `harts` or `faults` to run a program. Type `exit` to shut
 
 ## Reading this book
 
-The chapters follow the order the kernel needs things during boot. That’s roughly the order I built them in. *The path taken* covers the actual development order.
+The chapters follow the order the kernel needs things during boot. That’s roughly the order I built them in.
 
 Each chapter starts with a problem and a diagram, then walks through the code in mret. It ends with what the implementation gives up, how a production kernel might handle it, and where to read more.
 

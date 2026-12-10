@@ -2,7 +2,7 @@
 
 [Introduction](introduction.md)
 
-# The machine
+# Boot
 
 - [Boot from reset to S-mode](boot.md)
 - [Device tree](device-tree.md)
@@ -14,16 +14,16 @@
 - [Virtual memory](virtual-memory.md)
 - [Kernel heap](kernel-heap.md)
 
-# Control flow
+# Traps and system calls
 
 - [Traps](traps.md)
 - [Timer and interrupts](timer-and-interrupts.md)
 - [System calls](system-calls.md)
 
-# Processes
+# Running programs
 
 - [User mode and the ELF loader](user-mode.md)
-- [Processes: fork, exec, exit](processes.md)
+- [Processes](processes.md)
 - [Scheduler](scheduler.md)
 - [Several harts](several-harts.md)
 
@@ -32,8 +32,7 @@
 - [VirtIO block device](virtio-block.md)
 - [Filesystem](filesystem.md)
 
-# Engineering
+# Appendix
 
 - [Testing](testing.md)
-- [The path taken](path-taken.md)
 - [References](references.md)

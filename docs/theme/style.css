@@ -1,0 +1,112 @@
+html.coal,
+html.navy,
+html.ayu {
+    --bg: #1b1b1b;
+    --fg: #c8c8c8;
+    --sidebar-bg: #151515;
+    --sidebar-fg: #a8a8a8;
+    --sidebar-non-existant: #5a5a5a;
+    --sidebar-active: #ffffff;
+    --sidebar-spacer: #2a2a2a;
+    --scrollbar: #444444;
+    --icons: #6a6a6a;
+    --icons-hover: #c8c8c8;
+    --links: #e0e0e0;
+    --inline-code-color: #d6d6d6;
+    --theme-popup-bg: #151515;
+    --theme-popup-border: #3a3a3a;
+    --theme-hover: #262626;
+    --quote-bg: #222222;
+    --quote-border: #3a3a3a;
+    --table-border-color: #3a3a3a;
+    --table-header-bg: #222222;
+    --table-alternate-bg: #1b1b1b;
+    --searchbar-border-color: #3a3a3a;
+    --searchbar-bg: #222222;
+    --searchbar-fg: #c8c8c8;
+    --searchresults-header-fg: #888888;
+    --searchresults-border-color: #3a3a3a;
+    --searchresults-li-bg: #222222;
+    --search-mark-bg: #6b5a1e;
+}
+
+html {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    font-size: 58%;
+}
+
+:root {
+    --mono-font: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    --content-max-width: 760px;
+    --code-font-size: 0.95em;
+}
+
+.content main {
+    line-height: 1.65;
+}
+
+.content a {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+}
+
+.content a:hover {
+    text-decoration-color: currentColor;
+}
+
+.content h1,
+.content h2,
+.content h3 {
+    font-weight: 600;
+}
+
+html:is(.coal, .navy, .ayu) .content :is(h1, h2, h3, th) {
+    color: #ffffff;
+}
+
+.content h1 {
+    font-size: 1.6em;
+}
+
+.content h2 {
+    font-size: 1.25em;
+    margin-block-start: 2.2em;
+    padding-bottom: 0.3em;
+    border-bottom: 1px solid var(--table-border-color);
+}
+
+.content table {
+    margin: 1.5em 0;
+    width: 100%;
+    font-size: 0.95em;
+}
+
+.content table th {
+    text-align: left;
+    font-weight: 600;
+}
+
+.content table td,
+.content table th {
+    padding: 6px 12px;
+}
+
+html:is(.coal, .navy, .ayu) .content :not(pre) > code,
+html:is(.coal, .navy, .ayu) .content pre > code.hljs {
+    background: #222222;
+}
+
+.menu-title {
+    font-weight: 400;
+    letter-spacing: 0.05em;
+}
+
+pre.mermaid {
+    background: none;
+    text-align: center;
+}
+
+.sidebar .on-this-page {
+    border-inline-start-color: var(--table-border-color);
+}

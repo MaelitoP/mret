@@ -1,69 +1,56 @@
 # Testing
 
-A kernel is awkward to test. Most of it only runs on bare hardware, a bug often shows up as silence, and timing changes from one run to the next.
+I run the tests on the host where I can and boot QEMU for the rest. CI runs all four checks on every push.
 
-mret has four kinds of checks, and CI runs all of them on every push.
-
-| Check | What it catches | Runs on |
+| Check | What it covers | Where it runs |
 |---|---|---|
-| Host unit tests | Wrong logic in parsers, page tables, and the allocator | The build machine |
-| Boot test | Anything that changes what the kernel prints | QEMU |
-| Benchmarks | A change in the cost of a kernel operation | QEMU |
-| Size budgets | A kernel image or a boot that grew past a limit | The build and QEMU |
+| Unit tests | Parsers, page tables, and the page allocator | Host |
+| Boot test | Console output and exit status | QEMU |
+| Benchmarks | Instruction counts for individual operations | QEMU |
+| Size budgets | Kernel image size and boot instruction count | Build and QEMU |
 
 ## Host unit tests
 
-The parts of the kernel that need no hardware live in their own crates: `device_tree`, `elf`, `memory`, and `mretfs`. They’re `no_std` and build for the kernel’s target, but they also build for the host, where `cargo test` can run them.
+`device_tree`, `elf`, `memory`, and `mretfs` are `no_std` crates that also build for the host. Pass `host-tuple` explicitly because the workspace defaults to the kernel’s RISC-V target.
 
 ```sh
 cargo test --workspace --target host-tuple
 ```
 
-| Crate | What the tests feed it |
+| Crate | Test inputs |
 |---|---|
 | `device_tree` | Hand-built blobs, including truncated and malformed ones |
-| `elf` | Files no linker writes, one per check the parser makes |
-| `memory` | An allocator over host memory, and page tables built in it |
-| `mretfs` | In-memory disks with bad superblocks, tables, and entries |
+| `elf` | Hand-built ELF files that exercise individual parser checks |
+| `memory` | An allocator backed by a host buffer, with page tables built in it |
+| `mretfs` | In-memory disks with invalid superblocks, tables, and entries |
 
-Splitting the crates this way put a constraint on the design. Code that touches a register or a global stays in the kernel. The page table code, for example, keeps its three hardware operations in one small private module, with stand-ins on the host.
+Keeping these crates testable on the host shapes where the hardware code lives. Most register access and global state stay in the kernel. The page table code puts its three hardware operations in a private module and substitutes host implementations for tests.
 
-The offset between physical and virtual addresses is 0 on the host. A test there checks the table walk and says nothing about the split between the two halves of the address space.
+The host uses a physical-to-virtual offset of zero. Those tests cover the table walk. The upper-half mapping gets exercised under QEMU.
 
 ## Boot test
 
-`tests/boot.py` boots the kernel in QEMU, types commands at the shell, and compares the whole console output with a file of 104 expected lines.
+`tests/boot.py` boots QEMU, sends commands to the shell, and compares the console output against 104 expected lines. The boot demos leave a record of what ran, such as a freed page being reused, a bad system call returning an error, or a process releasing its pages.
 
-The kernel’s demos exist for this test. Each line the kernel prints at boot records a check: a freed page was reused, a file was read, a bad system call was refused, a process returned every page it took.
+QEMU’s `-icount` ties guest time to the number of instructions executed, which makes timer behavior less dependent on host speed. The script masks hexadecimal values before comparing the output because addresses can differ between debug and release builds.
 
-Two things make the output repeatable.
-
-| Problem | Fix |
-|---|---|
-| Timer interrupts land at different points depending on host speed | QEMU runs with `-icount`, which ties guest time to the number of instructions executed |
-| Addresses differ between debug and release builds | The script masks hexadecimal numbers before comparing |
-
-The script runs the boot in several configurations.
-
-| Variant | What must happen |
+| Configuration | What the test expects |
 |---|---|
 | Default, debug and release | The full expected output |
-| `--no-disk` | The kernel says there’s no block device and powers off |
-| `--no-filesystem` | The kernel says the disk has a bad magic and powers off |
-| `--harts 4` | Each hart reports in order, and a second hart takes a process |
-| `--harts 9` | The ninth hart stays parked and the kernel says so |
-| `--harts 4 --no-aclint` | The harts start through the CLINT, with no wake-up device |
-| `--fault kernel-stack-overflow` | The kernel panics with a fault in its stack’s guard page |
+| `--no-disk` | The kernel reports that there’s no block device and shuts down |
+| `--no-filesystem` | The kernel reports bad filesystem magic and shuts down |
+| `--harts 4` | Harts report in order and a second hart runs a process |
+| `--harts 9` | The kernel reports that the ninth hart stays parked |
+| `--harts 4 --no-aclint` | Secondary harts start through the CLINT, with no SSWI device |
+| `--fault kernel-stack-overflow` | The kernel reports a fault in the stack guard page |
 
-The last one builds the kernel with a feature that recurses forever. It proves the guard page is in place and that the fault is reported from the trap stack.
+The stack overflow variant enables a feature that recurses until the kernel stack hits its guard page. The expected panic checks that the guard page is unmapped and that the handler can report the fault from the trap stack.
 
-To end a run, the kernel writes to QEMU’s test device, which powers the machine off with an exit code. The script checks the code along with the output.
+The kernel ends the run by writing to QEMU’s test device. The script checks QEMU’s exit code as well as the console output.
 
 ## Benchmarks
 
-Timing a kernel under an emulator on a shared CI machine gives noise. Counting instructions doesn’t. Under `-icount`, the same kernel executes the same instructions every run, so the count is exact.
-
-A kernel built with the `benchmark` feature measures its own operations by reading the `instret` counter around them (`src/benchmark.rs`):
+Wall-clock timings vary across CI runs, so the benchmarks count retired guest instructions. With the `benchmark` feature enabled, the kernel reads `instret` before and after each operation (`src/benchmark.rs`).
 
 ```rust
 fn count_instructions<T>(operation: impl FnOnce() -> T) -> (usize, T) {
@@ -73,7 +60,7 @@ fn count_instructions<T>(operation: impl FnOnce() -> T) -> (usize, T) {
 }
 ```
 
-It prints one line per operation and size:
+The output includes the operation, input size, and instruction count.
 
 ```text
 benchmark page_alloc 256 524361
@@ -84,45 +71,38 @@ benchmark block_read_sector 1 9436
 benchmark system_call_yield 1 3714
 ```
 
-`tests/benchmark.py` makes two comparisons.
+`tests/benchmark.py` compares each count against a committed baseline. If a patch changes a measured path, the baseline diff shows the change in review. For operations measured at two sizes, the script also checks that doubling the input costs at most 2.1 times as many instructions. That can catch a scan accidentally added to a path that runs once per item.
 
-| Comparison | Catches |
-|---|---|
-| Each count against a committed baseline, exactly | Any change to a measured path, even one instruction |
-| The count at 2N against the count at N, which must be at most 2.1 times larger | An operation whose cost per item grows with the size |
-
-The first makes a performance change visible in review: the commit has to update the baseline file. The second catches an accidental change of complexity, such as an allocation that scans a list.
-
-The last line is measured from user mode. A program on the benchmark disk reads `instret`, calls `yield`, and reads it again. The 3,714 instructions are a full round trip through the trap entry, the handler, the scheduler, and back.
+The `yield` benchmark reads `instret` from user mode. Its 3,714 instructions include the whole round trip through trap entry, the system call handler, the scheduler, and the return to user mode.
 
 ## Size budgets
 
-`tests/budget.py` fails when the kernel image or the boot’s instruction count goes above a limit written in the script.
+`tests/budget.py` checks the kernel image size and the number of instructions retired during boot.
 
 | Build | Image limit | Boot limit |
 |---|---:|---:|
 | Debug | 205,000 bytes | 90,500,000 instructions |
 | Release | 95,000 bytes | 11,460,000 instructions |
 
-These are ceilings, where the benchmarks are baselines. A commit that needs more room raises the limit by hand and says so in its message.
+Both checks allow any value up to the limit. If a change needs more room, I raise the limit in the script and explain it in the commit message.
 
 ## CI
 
-One GitHub Actions job runs everything in order: formatting, Clippy with warnings denied for both targets, the host tests, both builds, then the boot, benchmark, and budget tests in each configuration.
+One GitHub Actions job checks formatting, runs Clippy with warnings denied, runs the host unit tests, and builds the debug and release kernels. It then runs the boot, benchmark, and budget scripts for both builds.
 
-Clippy runs twice because the workspace builds for two targets. The first pass lints the kernel and user programs for RISC-V. The second lints the test code for the host.
+Clippy runs once for RISC-V to cover the kernel and user programs, and again for the host to cover the unit tests.
 
 ## Trade-offs
 
-- **Output comparison.** The boot test is cheap to write and catches a lot, but a failure is a diff of console lines. It says something changed and leaves you to find out what. It also makes the kernel’s boot noisy.
-- **Exact instruction counts.** Any change to a measured path fails the benchmark test until its baseline is regenerated, including changes that have nothing to do with performance. The baselines also depend on the compiler version, which is pinned for that reason.
-- **Instructions aren’t time.** The count ignores caches, branch prediction, and the cost of a device access. It tracks how much work the kernel does, which is the part a code change controls.
-- **Emulator-specific.** QEMU 10.2 counts `ecall` and `wfi` differently from earlier versions. The benchmark script accepts either the baseline or the known overcount for those operations.
-- **No tests of concurrency.** The boot test with several harts checks that they start and share work. It can’t provoke a race. The lock order is kept by convention and review.
+- **Console snapshots.** The boot test exercises several kernel paths in one run. A failure gives you a diff of console lines, so you still have to trace the change back to the code. The checks also make boot noisy.
+- **Exact counts.** Even a harmless change to a measured path can require updating the baseline. Compiler changes can do the same, which is one reason the toolchain is pinned.
+- **Instruction counts.** The counts track how many instructions the guest retires. Device latency, cache misses, and branch prediction can all change runtime without changing the count.
+- **QEMU versions.** QEMU 10.2 counts `ecall` and `wfi` differently from earlier versions. For the affected operations, the benchmark script accepts the baseline or the known higher count.
+- **Concurrency coverage.** The multi-hart boot test checks startup and work sharing. It leaves race detection to review, including whether every new call path follows the lock order.
 
 ## References
 
-- QEMU documents instruction counting and what it makes deterministic. [QEMU TCG instruction counting](https://www.qemu.org/docs/master/devel/tcg-icount.html)
-- The unprivileged specification defines the `instret` counter and `rdinstret`. [Zicntr and Zihpm extensions](https://docs.riscv.org/reference/isa/unpriv/counters.html)
-- Cargo’s `host-tuple` target name is what lets one workspace test on the host while building for RISC-V by default. [Cargo: `--target`](https://doc.rust-lang.org/cargo/commands/cargo-test.html#compilation-options)
-- Philipp Oppermann describes a different approach: custom test frameworks that run inside the kernel. [Writing an OS in Rust: Testing](https://os.phil-opp.com/testing/)
+- QEMU describes how `-icount` relates guest time to instruction execution. [QEMU TCG instruction counting](https://www.qemu.org/docs/master/devel/tcg-icount.html)
+- The RISC-V specification defines `instret` and `rdinstret`. [Zicntr and Zihpm extensions](https://docs.riscv.org/reference/isa/unpriv/counters.html)
+- Cargo documents `host-tuple` as a target for commands such as `cargo test`. [Cargo `--target`](https://doc.rust-lang.org/cargo/commands/cargo-test.html#compilation-options)
+- Philipp Oppermann shows how to run tests inside a Rust kernel with a custom test framework. [Writing an OS in Rust: Testing](https://os.phil-opp.com/testing/)

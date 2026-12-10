@@ -1,18 +1,17 @@
 # System calls
 
-A process in U-mode can compute and touch its own memory. It can’t reach a device, another process, or the kernel. To print, read a key, or exit, it has to ask.
-
-The `ecall` instruction is how it asks. It raises an exception, the hart traps into the kernel, and the trap handler finds out what the process wanted from its registers.
+A user process needs the kernel to print to the console, read input, or exit. It puts a system call number and its arguments in registers, then runs `ecall`. The instruction traps into S-mode, where the kernel reads those registers from the trap frame.
 
 ## Calling convention
 
-| Register | On `ecall` | On return |
+| Register | On `ecall` | On return to the caller |
 |---|---|---|
-| `a7` | The system call number | Unchanged |
-| `a0`, `a1` | The arguments | `a0` holds the result |
-| Everything else | | Unchanged |
+| `a7` | System call number | Unchanged |
+| `a0` | First argument | Result |
+| `a1` | Second argument | Unchanged |
+| Other registers | | Unchanged |
 
-On the user side, the whole mechanism is one instruction. From `user/src/lib.rs`:
+The `abi` crate defines the call numbers for both the kernel and user programs. The raw wrapper in `user/src/lib.rs` puts the arguments in the right registers and reads the result from `a0`.
 
 ```rust
 pub unsafe fn system_call(number: usize, arguments: [usize; 2]) -> isize {
@@ -30,20 +29,18 @@ pub unsafe fn system_call(number: usize, arguments: [usize; 2]) -> isize {
 }
 ```
 
-The numbers live in the `abi` crate. The kernel and the user programs both depend on it, so each number is defined once.
-
 ## The calls
 
 | Number | Call | Arguments | Result |
 |---:|---|---|---|
-| 1 | `write` | Address, length | Bytes printed |
-| 2 | `yield` | | 1 if another process exists, 0 if the caller is alone |
-| 3 | `exit` | Status | Doesn’t return |
-| 4 | `exec` | Address and length of a file name | Doesn’t return on success |
-| 5 | `read` | Address, length | Bytes received, 0 if none has arrived |
-| 6 | `fork` | | The child’s number plus one in the parent, 0 in the child |
+| 1 | `write` | Buffer address and length | Bytes printed |
+| 2 | `yield` | | `1` if another process exists, `0` if the caller is alone |
+| 3 | `exit` | Exit status | Does not return |
+| 4 | `exec` | Filename address and length | Starts the new program on success |
+| 5 | `read` | Buffer address and length | Bytes received, or `0` when no input is available |
+| 6 | `fork` | | Child’s process number plus one in the parent, `0` in the child |
 
-In the kernel, the trap handler advances the frame’s `sepc` past the `ecall` and calls `syscall::handle`, which dispatches on `a7` (`src/syscall.rs`).
+The trap handler advances the saved `sepc` past `ecall` before calling `syscall::handle` in `src/syscall.rs`. That way, `yield` saves a frame that can resume after the call, and `fork` gives the child a frame that resumes there too. `exec` installs the new program’s frame, and `exit` can install another process’s frame.
 
 ```rust
 pub fn handle(frame: &mut TrapFrame) -> Next {
@@ -65,25 +62,21 @@ pub fn handle(frame: &mut TrapFrame) -> Next {
 }
 ```
 
-`sepc` moves before the dispatch because several calls replace the frame. `yield` and `exit` swap in another process’s frame, `exec` swaps in the new program’s, and `fork` copies the frame for the child.
-
 ## Errors
 
-A call that fails returns a negative value in `a0`. A count of bytes is never negative, so the two can’t be confused.
+A failed call returns a negative value in `a0`. Byte counts and other successful results are nonnegative.
 
 | Value | Error | Example |
 |---:|---|---|
-| -1 | `BadAddress` | `write` from an address the process can’t read |
-| -2 | `UnknownSystemCall` | A number that isn’t in the table |
-| -3 | `NotFound` | `exec` of a name no file has |
-| -4 | `NotExecutable` | `exec` of a text file |
-| -5 | `Io` | The disk failed during `exec` |
-| -6 | `OutOfMemory` | No page left for the new program |
-| -7 | `TooManyProcesses` | `fork` with the process table full |
+| -1 | `BadAddress` | `write` points to memory the process can’t read |
+| -2 | `UnknownSystemCall` | `a7` contains an unknown call number |
+| -3 | `NotFound` | `exec` names a file that doesn’t exist |
+| -4 | `NotExecutable` | `exec` tries to load a text file |
+| -5 | `Io` | A disk read fails during `exec` |
+| -6 | `OutOfMemory` | The loader runs out of pages |
+| -7 | `TooManyProcesses` | `fork` runs with a full process table |
 
-A failed call doesn’t end the process. The kernel prints a line and returns to it.
-
-The `user` crate wraps the raw call in safe functions that take slices and return `Result`. A program never sees the negative number.
+The kernel logs the failure and returns to the caller. The safe wrappers in the `user` crate take slices where appropriate and decode the raw return value into a `Result`.
 
 ```rust
 pub fn write(bytes: &[u8]) -> Result<usize, Error> {
@@ -96,9 +89,9 @@ pub fn write(bytes: &[u8]) -> Result<usize, Error> {
 }
 ```
 
-## `write` in detail
+## Console output
 
-`write` shows the pattern every call that touches user memory follows.
+`write` copies up to 256 bytes from user memory into a buffer on the kernel stack. `read_user` checks each page the copy touches. If any part of that chunk is invalid, the call returns an error before printing anything.
 
 ```rust
 fn write(pointer: usize, length: usize) -> Result<usize, Error> {
@@ -114,32 +107,26 @@ fn write(pointer: usize, length: usize) -> Result<usize, Error> {
 }
 ```
 
-It copies at most 256 bytes into a buffer on the kernel stack, through `read_user`, which checks every page. Then it prints from the buffer. If any byte of the range is bad, nothing is printed.
+The copy can fault in a lazily allocated user stack page, so it takes the page allocator lock as well as the scheduler lock. Both locks are released before printing. For a request longer than 256 bytes, `write` returns a short count and the caller can send the rest in another call.
 
-A longer request is a short write. The call returns 256 and the program calls again for the rest.
+## Console input and `yield`
 
-The locks are held for the copy only. The copy may allocate a stack page the process hasn’t touched yet, which is why the page allocator’s lock is taken too.
+`read` checks that the destination range is writable before taking bytes from the UART input buffer. A bad address leaves the input in the buffer. When there’s no input, `read` returns `0` immediately. The shell calls `yield` and tries again.
 
-## `read` and `yield`
+`yield` lets the scheduler pick another ready process. Its result tells the caller whether any other process exists, including one already running on another hart. The demos loop until `yield` returns `0`, which tells them they’re the only process left.
 
-`read` never waits. With nothing in the input buffer it returns 0, and the caller decides what to do. The shell yields and tries again.
-
-Before it takes any byte from the input buffer, `read` checks that the whole destination range is writable. A call that fails consumes no input.
-
-`yield` gives up the rest of the caller’s turn. Its result says whether another process exists, which gives programs a crude way to wait: a parent that loops on `yield` until it returns 0 has waited for every other process to be gone.
-
-`exit`, `exec`, and `fork` are covered with processes.
+See [Processes](processes.md) for `fork`, `exec`, and `exit`.
 
 ## Trade-offs
 
-- **Two arguments.** Every call so far fits in `a0` and `a1`. Linux passes up to six, in `a0` to `a5`.
-- **Copying through a kernel buffer.** `write` copies each byte twice and caps a call at 256 bytes, in exchange for never holding a lock while printing and never printing part of a bad range.
-- **No blocking calls.** Nothing in the kernel can put a process to sleep until an event. `read` polls, and there’s no `wait` for a child. A process that waits burns its time slice yielding.
-- **A print per failure.** The kernel logs every failed call to the console. That made the boot test’s expected output a record of each check. A real kernel returns the error silently.
-- **No file descriptors.** `write` always goes to the console and `read` always comes from it. `exec` is the only call that names a file.
+- **Two arguments.** All six calls fit in `a0` and `a1`. Linux’s RISC-V ABI uses `a0` through `a5` for up to six arguments.
+- **A stack buffer for `write`.** Staging the bytes adds a copy and limits each call to 256 bytes. It lets the kernel finish checking the user buffer and release the scheduler and allocator locks before touching the UART.
+- **Polling.** User code stays runnable while waiting for input or for another process to exit. There’s no sleeping state or `wait` call.
+- **Logging failures.** The console messages let the boot test verify which checks ran. They also mean a program can fill the console by repeatedly making a bad call.
+- **No file descriptors.** `read` and `write` use the console. `exec` is the only call that takes a filename.
 
 ## References
 
-- The RISC-V calling convention says which registers carry arguments. Linux’s system call ABI on RISC-V uses the same `a7` and `a0` layout. [RISC-V ELF psABI](https://github.com/riscv-non-isa/riscv-elf-psabi-doc) · [`syscall(2)`](https://man7.org/linux/man-pages/man2/syscall.2.html)
-- The xv6 book follows a system call from `ecall` to the kernel function and back, and explains why user pointers need checking. [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf), chapter 4
-- Stephen Marz adds system calls from machine mode in chapter 7. [The Adventures of OS, chapter 7](https://osblog.stephenmarz.com/ch7.html)
+- The RISC-V ABI defines the argument registers. The Linux `syscall(2)` page shows how Linux uses them for system calls. [RISC-V ELF psABI](https://github.com/riscv-non-isa/riscv-elf-psabi-doc) · [`syscall(2)`](https://man7.org/linux/man-pages/man2/syscall.2.html)
+- Chapter 4 of the xv6 book follows a system call through the trap handler and explains how the kernel checks user pointers. [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf)
+- Stephen Marz’s course implements system calls in machine mode. [The Adventures of OS, chapter 7](https://osblog.stephenmarz.com/ch7.html)

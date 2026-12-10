@@ -1,28 +1,28 @@
 # Several harts
 
-`cargo run -- -smp 4` gives the machine four harts. Hart 0 boots the kernel, the others join, and from then on they’re equal. Each runs a process when one is ready and sleeps when none is.
+Run `cargo run -- -smp 4` to boot with four harts. Hart 0 sets up the kernel and starts the others. After that, any hart can run a ready process or go idle when there’s no work.
 
-Two problems come with that. Harts share the kernel’s data and can touch it at the same instant. And a hart caches things, such as address translations, that another hart can make stale.
+Harts share the scheduler, allocators, and devices, so access to that state needs coordination. Each hart also caches address translations. The kernel has to account for those when it changes a mapping or moves a process.
 
-## What each hart owns
+## Per-hart state
 
 | Per hart | Shared |
 |---|---|
-| Registers, including `satp`, `stvec`, and `sscratch` | The kernel image and its statics |
-| A kernel stack and a trap stack | The page allocator and the heap |
-| A timer (`stimecmp`) | The scheduler’s table |
-| A PLIC context | The kernel’s page tables |
-| The process it’s running | The devices |
+| Registers, including `satp`, `stvec`, and `sscratch` | Kernel image and statics |
+| Kernel stack and trap stack | Page allocator and heap |
+| Timer compare register (`stimecmp`) | Scheduler table |
+| PLIC context | Kernel page tables |
+| Current process | Devices |
 
-The kernel needs to know which hart it’s on to find the right column. No supervisor register holds the hart ID, so `_start` copies it from `mhartid` into `tp`, and the kernel never writes `tp` again. `hart::id()` reads it.
+`_start` reads the hart ID from `mhartid` in machine mode and puts it in `tp`. Kernel code leaves `tp` alone, and `hart::id()` reads it when it needs to find per-hart state.
 
-While a process runs, `tp` belongs to the process. The trap entry saves it with the other registers and loads the hart ID back from the stack.
+In user mode, `tp` belongs to the process. On a trap, the entry code saves the user value in the trap frame and reloads the hart ID from the kernel stack.
 
-## Bringing a hart up
+## Starting secondary harts
 
-The secondary harts wait in `_start` until hart 0 writes to their `msip` register, as the boot chapter describes. Hart 0 does that after it has built the kernel’s address space and recorded what the others will need.
+Secondary harts wait in `_start` until hart 0 writes to their `msip` register. By then, hart 0 has built the kernel page tables and initialized the shared state the other harts need.
 
-A released hart arrives in `hart_main` (`src/hart.rs`):
+Each secondary hart enters `hart_main` in `src/hart.rs`.
 
 ```rust
 pub extern "C" fn hart_main() -> ! {
@@ -42,13 +42,13 @@ pub extern "C" fn hart_main() -> ! {
 }
 ```
 
-The load of `KERNEL_SATP` does two jobs. It gives the hart the address space to switch to. And because hart 0 stores it with `Release` and this load uses `Acquire`, it guarantees the new hart sees everything hart 0 wrote to memory before the store, including the driver addresses.
+Hart 0 publishes `KERNEL_SATP` with a `Release` store. When a secondary hart reads that value with `Acquire`, it gets the address space to activate and sees the writes hart 0 made before publishing it, including the driver addresses.
 
-Hart 0 releases one hart at a time and waits for each to report in. The boot lines come out in order whatever the host’s threads do.
+Hart 0 waits for each hart to report online before releasing the next one. That keeps the boot messages in hart order.
 
-## Spinlock
+## Spinlocks
 
-`SpinLock<T>` wraps a value that more than one hart uses (`src/lock.rs`). It stores the value and an `owner`: the ID of the hart holding it, or a sentinel when it’s free.
+`SpinLock<T>` in `src/lock.rs` stores a value and an atomic owner field. The owner is either a hart ID or `UNLOCKED`.
 
 ```rust
 pub fn lock(&self) -> SpinLockGuard<'_, T> {
@@ -74,62 +74,50 @@ pub fn lock(&self) -> SpinLockGuard<'_, T> {
 }
 ```
 
-Taking the lock is one atomic compare-and-exchange: write my ID if the owner is “nobody”. If another hart holds it, the caller spins and tries again.
+The caller masks interrupts on its hart, then uses a compare-and-exchange to claim the lock. If another hart holds it, the caller spins. If the owner is the caller itself, the assertion points to the recursive lock attempt.
 
-| Design choice | Reason |
-|---|---|
-| Interrupts are masked while the lock is held | An interrupt handler that needed the same lock would wait for code that can’t run until the handler returns |
-| The owner is a hart ID, not a boolean | A hart that takes a lock it already holds gets a panic with the caller’s location, in place of a silent hang |
-| The guard can’t move to another hart | Dropping it restores the interrupt state of the hart that took it |
-
-Dropping the guard releases the lock. Rust’s borrow rules do the rest: the only way to reach the value is through a guard.
+Interrupts stay masked while the guard is alive. Otherwise, a handler on the same hart could try to take the lock and spin forever, since the code holding it can’t resume until the handler returns. Dropping the guard releases the lock and restores the previous interrupt state. The guard stays on the hart that acquired it.
 
 ## Lock order
 
-Two harts that take the same two locks in opposite orders can each end up waiting for the other forever. The kernel avoids it by always nesting its eight locks in one order.
+If two harts take the same locks in opposite orders, each can end up waiting for the other. When mret nests locks, it takes them in order from top to bottom.
 
-| Order | Lock | Notes |
+| Order | Lock | Where it’s used |
 |---:|---|---|
-| 1 | Scheduler | Held by most system calls |
-| 2 | Page allocator | Also taken inside the heap’s lock, on a refill |
-| 3 | Block request | Held for a whole disk read |
-| 4 | Block device state, UART input | Taken by interrupt handlers |
-| 5 | UART output | Nothing is locked while it’s held |
+| 1 | Scheduler | Most system calls |
+| 2 | Page allocator | Page operations and heap refills |
+| 3 | Block request | Held across a disk read |
+| 4 | Block device state, UART input | Also taken by interrupt handlers |
+| 5 | UART output | Held while printing a line |
 
-A hart may skip levels but never goes back up. The filesystem’s lock sits outside the order: it’s only ever held alone, for the one statement that copies the mounted filesystem out.
+A hart can skip levels. The filesystem lock is held on its own, just long enough to copy out the mounted filesystem. The UART output lock comes last because code can print while holding any of the other locks. Holding it for a whole line keeps output from different harts from mixing on that line.
 
-The UART output lock is innermost because a `println!` can happen anywhere. It’s held for a whole line, so two harts’ lines never interleave.
-
-One consequence is easy to trip over. The heap takes the page allocator’s lock when it refills, so code holding the page allocator’s lock must not allocate from the heap. That’s why an address space keeps its regions in a fixed array.
+The heap lock also comes before the page allocator lock, since a refill needs a page. Code that already holds the page allocator lock has to avoid heap allocations. That’s why an address space stores its regions in a fixed array.
 
 ## Panics
 
-A panic can start anywhere, including inside a `println!` with the output lock held. So the panic handler takes no lock. It writes straight to the UART.
+A panic can happen inside `println!` while the UART output lock is held. The panic handler writes directly to the UART without taking a lock.
 
-It also has to stop the other harts, and nothing can interrupt them. The handler sets a flag, and every `lock` call checks it first. A hart that sees the flag halts where it stands. Every hart reaches a lock at its next trap, so they all stop within a tick.
+It also sets `PANICKING`. Other harts check the flag when they try to acquire a spinlock and halt if it’s set. A hart running user code sees the flag when its next timer trap reaches the scheduler lock.
 
-## No TLB shootdown
+## Address translations and instruction caches
 
-When a kernel changes a page table, harts that cached the old translation have to be told to drop it. That’s a TLB shootdown, and it needs an interrupt to every hart using the address space.
+A TLB shootdown asks another hart to discard cached address translations after a page table changes. mret avoids remote flushes by keeping each process address space active on at most one hart. Only the hart running the process changes its active mappings.
 
-mret doesn’t have one. It avoids the need with a rule: a process’s address space is in the `satp` of at most one hart, the one running that process, and only that hart changes it.
-
-| Event | Why one hart is enough |
+| Event | What happens |
 |---|---|
-| A page fault maps or unshares a page | It runs on the hart running the process, which flushes its own TLB |
-| `fork` clears W in the parent’s entries | Same; the child’s address space isn’t active anywhere yet |
-| A process exits | Its hart switches `satp` away first, which flushes, then frees |
-| A process moves to another hart | Each hart’s `satp` write flushes that hart |
+| A page fault maps or unshares a page | The faulting hart updates the mapping and flushes its local TLB. |
+| `fork` clears the parent’s write bits | The parent’s hart flushes locally. The child’s address space is still inactive. |
+| A process exits | Its hart switches away from the address space and flushes before the tables are freed. |
+| A process moves to another hart | The old hart flushes when switching away. The new hart flushes when activating the address space. |
 
-The kernel’s own page tables never change after boot, so idle harts can’t hold anything stale either.
+The kernel page tables stay fixed after boot.
 
-Instruction caches need one more step. `fence.i` only affects the hart that runs it, and a program may be loaded by one hart and run by another. So every resume of a process runs `fence.i`, and the loader ends with a data fence so the other hart’s `fence.i` covers its writes.
+Instruction fetches need separate synchronization. `fence.i` affects only the hart that executes it. The loader finishes with a data fence to order its writes, and every hart executes `fence.i` before resuming a process. That covers the case where one hart loads a program and another runs it.
 
 ## Waking an idle hart
 
-When `fork` makes a new process ready, an idle hart should take it right away. Idle harts sleep in `wfi`, so something has to wake one.
-
-The kernel sends a supervisor software interrupt. With no firmware to ask, it comes from a device: the ACLINT SSWI has one register per hart, and writing 1 to it sets that hart’s pending bit.
+After `fork` makes a child ready, the scheduler can wake an idle hart in `wfi` with a supervisor software interrupt. mret uses ACLINT SSWI directly. Writing `1` to a hart’s SSWI register sets its pending bit.
 
 ```rust
 pub fn wake_idle_harts(&self) {
@@ -140,23 +128,22 @@ pub fn wake_idle_harts(&self) {
 }
 ```
 
-The interrupt carries no data. It means “look at the table again”. A hart that wakes and finds nothing goes back to sleep, and that costs nothing.
+The interrupt tells the hart to check the scheduler table again. If another hart has already taken the work, it goes back to sleep.
 
-The idle loop clears its pending bit before it checks the table, never after. An interrupt sent after the clear is either for a process the check will find or still pending when the hart reaches `wfi`, which then returns at once. Clearing after the check could lose one.
+The idle loop clears the pending bit **before** checking the table. If work is already queued, the check finds it. If an interrupt arrives after the check, it stays pending and wakes `wfi`. Clearing the bit after the check could lose that wakeup.
 
-Without an SSWI device, the write does nothing and an idle hart picks the child up at its next timer tick.
+Without SSWI, an idle hart checks for work at its next timer tick.
 
 ## Trade-offs
 
-- **Spinning.** A hart waiting for a lock burns cycles. Some locks are held across a disk read, which is long. Linux uses spinlocks only for short sections and sleeping locks for the rest, which needs a way to put a thread to sleep.
-- **Few, coarse locks.** One lock covers the whole scheduler, so `exec` on one hart holds up every context switch on the others while it reads from disk. Finer locks scale better and are much harder to order correctly.
-- **No shootdown.** The single-owner rule rules out threads, since two threads of one process would share an address space on two harts. Adding them means adding shootdowns first.
-- **`fence.i` on every resume.** It’s only needed when a process changes harts or its code was just loaded, and it empties the instruction cache every time.
-- **Memory ordering on real hardware.** A lock’s release orders memory, not device writes. On QEMU a device write takes effect at once. On hardware, the last byte one hart sends to the UART could land after the next hart’s first without an explicit I/O fence.
+- **Coarse spinlocks.** `exec` can hold the scheduler lock while it reads from disk. Other harts wait for that read before they can switch processes. Sleeping locks would let those harts do other work, but require a scheduler that can put a task to sleep and resume it.
+- **One hart per address space.** Threads sharing an address space could run on different harts. Supporting that would require a way to invalidate stale translations on the other harts when a mapping changes.
+- **`fence.i` on every resume.** This keeps the resume path simple. It also pays for instruction-fetch synchronization when the process resumes on the same hart and its code is unchanged.
+- **Device ordering.** The lock orders access to shared memory. On real hardware, MMIO can require an explicit I/O fence too. For example, the last UART write from one hart could reach the device after the first write from the next hart. QEMU’s device model makes those writes visible immediately.
 
 ## References
 
-- The xv6 book’s locking chapter covers spinlocks, lock ordering, and why interrupts are disabled under a lock. [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf), chapter 6 · [xv6 `kernel/spinlock.c`](https://github.com/mit-pdos/xv6-riscv/blob/riscv/kernel/spinlock.c)
-- Mara Bos’s book explains atomics and memory ordering in Rust, including what `Acquire` and `Release` promise. [Rust Atomics and Locks](https://marabos.nl/atomics/)
+- Chapter 6 of the xv6 book covers spinlocks, interrupt masking, and lock ordering. [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf) · [xv6 `kernel/spinlock.c`](https://github.com/mit-pdos/xv6-riscv/blob/riscv/kernel/spinlock.c)
+- Mara Bos explains Rust atomics and what `Acquire` and `Release` guarantee. [Rust Atomics and Locks](https://marabos.nl/atomics/)
 - The ACLINT specification defines the MSWI and SSWI devices. [RISC-V ACLINT](https://github.com/riscv/riscv-aclint)
-- *Operating Systems: Three Easy Pieces* introduces locks and the problems of concurrent data structures. [Locks](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf)
+- *Operating Systems: Three Easy Pieces* introduces locks and the problems they solve. [Locks](https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf)
