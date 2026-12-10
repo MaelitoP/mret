@@ -8,7 +8,7 @@ The kernel and its program print one line per measurement, `benchmark NAME SIZE 
 the kernel powers off.
 The counts must be those of tests/benchmark.debug.expected, or of tests/benchmark.release.expected
 with --release, to the instruction: QEMU counts instructions under -icount, so the same kernel
-gives the same counts. The operations of MARGINS may differ by that much. And an
+gives the same counts. A count of OVERCOUNTS may also be that much above its baseline. And an
 operation measured at a SIZE other than 1 must also be measured at
 twice or at half that SIZE, and must not cost more than MAX_GROWTH times as much at the larger,
 whatever the baseline says.
@@ -31,10 +31,11 @@ DISK_VARIABLE = "MRET_DISK"
 PREFIX = "benchmark "
 # A cost per item that does not depend on the size gives at most 2; the rest is margin.
 MAX_GROWTH = 2.1
-# How far from the baseline a count may be. The first two wait for the disk in `wfi`, once per
-# sector, and QEMU 10.2 counts 2 instructions more than QEMU 11.1 for a hart that sleeps and wakes.
-# The table is two sectors. QEMU 10.2 also counts 1 more for a system call from U-mode and back.
-MARGINS = {"filesystem_find": 4, "block_read_sector": 2, "system_call_yield": 1}
+# What a QEMU before 11.1.3, as CI's 10.2, counts above the baseline. It counts an `ecall`, which
+# does not retire, and it counts twice the instructions that follow a `wfi` in its translation
+# block: the kernel's `wfi` is followed by a call, 2 instructions, and a disk read sleeps once per
+# sector. The table is two sectors.
+OVERCOUNTS = {"filesystem_find": 4, "block_read_sector": 2, "system_call_yield": 1}
 
 
 def main():
@@ -115,10 +116,10 @@ def parse(lines):
 
 
 def matches(counts, expected):
-    """Whether the measurements are the expected ones, in the same order, each count within the
-    margin of its operation."""
+    """Whether the measurements are the expected ones, in the same order, each count the expected
+    one or that plus the overcount of its operation."""
     return list(counts) == list(expected) and all(
-        abs(instructions - expected[name, size]) <= MARGINS.get(name, 0)
+        instructions - expected[name, size] in (0, OVERCOUNTS.get(name, 0))
         for (name, size), instructions in counts.items()
     )
 

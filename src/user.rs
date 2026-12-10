@@ -59,14 +59,15 @@ impl From<OutOfMemory> for Error {
     }
 }
 
-/// Reads the program in `file`, an ELF executable that is not trusted, and checks it with
-/// `Elf::parse` before it maps anything. Then records every segment as a region of `space`, maps
-/// its pages with the segment's permissions and reads the segment's bytes from the file into them,
-/// except the pages of a writable segment that hold no byte of the file: those are allocated when
-/// the program first touches them. The stack is a region of `STACK_PAGE_COUNT` pages below
-/// `STACK_TOP`, of which only the first is mapped. Copies `text` to the top of that page, and
-/// returns the frame the program starts from: its entry point, the text's address and length in
-/// `a0` and `a1`, and the stack pointer below the text.
+/// Loads the program in `file` into `space`. The file is an ELF executable that is not trusted:
+/// nothing is mapped unless `Elf::parse` accepts it.
+///
+/// The pages of a writable segment that hold no byte of the file, and the pages of the stack below
+/// its top one, are only allocated when the program first touches them.
+///
+/// The program receives a copy of `text` at the top of its stack. The returned frame is the state
+/// it starts from: its entry point, the text's address and length in `a0` and `a1`, and the stack
+/// pointer below the text.
 ///
 /// It waits for the disk as `virtio_block::read_sector` does, with `pages` borrowed all along.
 ///

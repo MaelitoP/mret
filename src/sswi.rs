@@ -48,7 +48,6 @@ pub fn raise(hart: usize) {
     unsafe { setssip.write_volatile(1) };
 }
 
-/// Clears this hart's pending supervisor software interrupt.
 pub fn clear_pending() {
     // SAFETY: clearing `sip.SSIP` only withdraws an interrupt that carries no data.
     unsafe { asm!("csrc sip, {}", in(reg) SIP_SSIP) };

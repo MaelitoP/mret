@@ -13,7 +13,6 @@ use crate::uart::println;
 /// Empty until `kmain` adds the processes.
 pub static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
 
-/// How many processes can exist at once.
 pub const MAX_PROCESSES: usize = 8;
 
 // `page::Allocator` counts the owners of a page, at most one per process, in a byte.

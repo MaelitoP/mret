@@ -146,7 +146,6 @@ pub unsafe fn start_others(count: usize, mswi: usize) {
     }
 }
 
-/// Stops this hart for good.
 pub fn halt() -> ! {
     // `wfi` wakes on any interrupt enabled in `sie` even with `sstatus.SIE` clear, and a timer
     // that is not armed again stays pending.

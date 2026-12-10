@@ -171,7 +171,6 @@ pub unsafe extern "C" fn enter_user(frame: &TrapFrame) -> ! {
     )
 }
 
-/// Points this hart's `stvec` at `trap_entry` and its `sscratch` at the top of its trap stack.
 /// Each hart calls it once, before it can take a trap.
 pub fn init() {
     let hart_id = hart::id();

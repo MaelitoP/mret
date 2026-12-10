@@ -114,9 +114,8 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
 }
 
 /// Builds the kernel's address space: the kernel image (text read/execute, rodata read-only, the
-/// rest read/write), the rest of RAM, and the UART, PLIC, MSWI, SSWI and test device blocks and
-/// the block device's slot of `platform`. The guard page under each hart's kernel stack stays
-/// unmapped.
+/// rest read/write), the rest of RAM, and every device of `platform`. The guard page under each
+/// hart's kernel stack stays unmapped.
 fn kernel_space(
     pages: &mut page::Allocator,
     platform: &Platform,
@@ -297,8 +296,6 @@ fn demonstrate_pages(pages: &mut page::Allocator) {
     }
 }
 
-/// Creates one process per entry of `PROCESS_TEXTS` from the file `FIRST_PROGRAM` and hands them
-/// to the scheduler.
 fn create_processes(
     kernel_space: &KernelSpace,
     filesystem: &Filesystem,
