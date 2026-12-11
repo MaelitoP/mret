@@ -9,10 +9,10 @@ use memory::paging::{self, AddressSpace, OutOfMemory, Permissions};
 
 use crate::filesystem::{self, File};
 use crate::page::{self, PAGE_SIZE};
+use crate::trap::TrapFrame;
 
 // A region per segment, and the stack's.
 const _: () = assert!(elf::MAX_SEGMENTS < paging::MAX_REGIONS);
-use crate::trap::TrapFrame;
 
 // The last page of the user range is never mapped: an access that runs past the stack faults.
 const STACK_TOP: usize = paging::USER_END - PAGE_SIZE;

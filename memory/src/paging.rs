@@ -675,8 +675,8 @@ impl AddressSpace {
             ),
         }
         let entry = self.level0_slot_or_alloc(pages, vaddr)?;
-        // SAFETY: `level0_slot_or_alloc` returns an entry of a table of this space, which `alloc` zeroed, so
-        // it is initialized.
+        // SAFETY: `level0_slot_or_alloc` returns an entry of a table of this space, which `alloc`
+        // zeroed, so it is initialized.
         assert!(
             !unsafe { entry.read() }.is_valid(),
             "page {vaddr:#x} is already mapped"
@@ -734,9 +734,9 @@ impl AddressSpace {
             let (bytes, len) = self.user_chunk(pages, vaddr, rest.len(), Access::Read)?;
             let (chunk, tail) = mem::take(&mut rest).split_at_mut(len);
             // SAFETY: the `len` bytes at `bytes` are inside one user page, which `map_user` took
-            // from `page::ALLOCATOR`: free RAM, mapped for the kernel in every address space. No
-            // reference to a user page exists, and `chunk` is borrowed exclusively, so the two
-            // do not overlap.
+            // from a `page::Allocator`: free RAM, mapped for the kernel in every address space.
+            // No reference to a user page exists, and `chunk` is borrowed exclusively, so the
+            // two do not overlap.
             unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), chunk.as_mut_ptr(), len) };
             // Cannot wrap: `level0_entry` refuses every address from `LOWER_HALF_END` up.
             vaddr += len;
@@ -764,8 +764,8 @@ impl AddressSpace {
         while !rest.is_empty() {
             let (bytes, len) = self.user_chunk(pages, vaddr, rest.len(), Access::Write)?;
             let (chunk, tail) = rest.split_at(len);
-            // SAFETY: as in `read_user`, with the user page as the destination. `Elf::parse`
-            // refuses a segment that is writable and executable, so no `fence.i` is needed.
+            // SAFETY: as in `read_user`, with the user page as the destination. No `Permissions`
+            // is writable and executable, so no `fence.i` is needed.
             unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), bytes.as_ptr(), len) };
             vaddr += len;
             rest = tail;
@@ -892,8 +892,8 @@ unsafe fn unshare(pages: &mut page::Allocator, slot: NonNull<Entry>) -> Result<(
     }
     let copy = pages.alloc().ok_or(OutOfMemory)?;
     // SAFETY: both are whole pages of free RAM, mapped for the kernel, `copy` is new, and no
-    // reference to a user page exists. The space is one of the owners of `page`, and gives it up for
-    // `copy`.
+    // reference to a user page exists. The space is one of the owners of `page`, and gives it up
+    // for `copy`.
     unsafe {
         copy.copy_from_nonoverlapping(page, PAGE_SIZE);
         slot.write(leaf.writable_at(copy));
@@ -956,11 +956,11 @@ mod tests {
     const MIB: usize = 1 << 20;
 
     fn kernel_space(pages: &mut page::Allocator) -> KernelSpace {
-        KernelSpace::new(pages, []).expect("the allocator holds a root")
+        KernelSpace::new(pages, []).unwrap()
     }
 
     fn pointer(addr: usize) -> NonNull<u8> {
-        NonNull::new(ptr::with_exposed_provenance_mut(addr)).expect("not address 0")
+        NonNull::new(ptr::with_exposed_provenance_mut(addr)).unwrap()
     }
 
     #[test]
@@ -1034,11 +1034,11 @@ mod tests {
             let mut pages = allocator();
             let kernel = kernel_space(&mut pages);
             let free_before = pages.free_count();
-            let mut space = AddressSpace::process(&kernel, &mut pages).expect("a root");
+            let mut space = AddressSpace::process(&kernel, &mut pages).unwrap();
             for &vaddr in vaddrs {
                 space
                     .map_user(&mut pages, vaddr, Permissions::ReadWrite)
-                    .expect("a page and its tables");
+                    .unwrap();
             }
             assert_eq!(space.page_count(), page_count);
             assert_eq!(pages.free_count(), free_before - page_count);
@@ -1051,8 +1051,8 @@ mod tests {
     fn free_leaves_the_tables_shared_with_the_kernel() {
         let mut pages = allocator();
         let kernel = kernel_space(&mut pages);
-        let kernel_table = pages.alloc().expect("a page");
-        let kernel_page = pages.alloc().expect("a page");
+        let kernel_table = pages.alloc().unwrap();
+        let kernel_page = pages.alloc().unwrap();
         let kernel_leaf = Entry::leaf(
             virtual_to_physical(kernel_page.addr().get()),
             Permissions::ReadWrite,
@@ -1066,10 +1066,10 @@ mod tests {
             kernel_table.cast::<Entry>().write(kernel_leaf);
         }
         let free_before = pages.free_count();
-        let mut space = AddressSpace::process(&kernel, &mut pages).expect("a root");
+        let mut space = AddressSpace::process(&kernel, &mut pages).unwrap();
         space
             .map_user(&mut pages, USER_START, Permissions::Read)
-            .expect("a page and its tables");
+            .unwrap();
 
         assert_eq!(space.free(&mut pages), 4);
         assert_eq!(pages.free_count(), free_before);
@@ -1083,16 +1083,14 @@ mod tests {
         let mut pages = allocator();
         let kernel = kernel_space(&mut pages);
         let free_before = pages.free_count();
-        let mut parent = AddressSpace::process(&kernel, &mut pages).expect("a root");
+        let mut parent = AddressSpace::process(&kernel, &mut pages).unwrap();
         for (vaddr, permissions) in [
             (USER_START, Permissions::ReadExecute),
             (USER_START + PAGE_SIZE, Permissions::ReadWrite),
         ] {
-            parent
-                .map_user(&mut pages, vaddr, permissions)
-                .expect("a page and its tables");
+            parent.map_user(&mut pages, vaddr, permissions).unwrap();
         }
-        let child = parent.fork(&mut pages).expect("a root and two tables");
+        let child = parent.fork(&mut pages).unwrap();
         assert_eq!(child.page_count(), 5);
         assert_eq!(pages.free_count(), free_before - 8);
 

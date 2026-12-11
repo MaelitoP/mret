@@ -25,8 +25,8 @@ pub unsafe fn init(base: usize) {
 /// Lets the supervisor software interrupt end this hart's `wfi` and interrupt it in U-mode. Each
 /// hart calls it once.
 pub fn init_hart() {
-    // SAFETY: the hart installed stvec before calling this, and trap_handler handles the software
-    // interrupt.
+    // SAFETY: the hart installed `stvec` before calling this, and `trap_handler` handles the
+    // software interrupt.
     unsafe { asm!("csrs sie, {}", in(reg) SIE_SSIE) };
 }
 

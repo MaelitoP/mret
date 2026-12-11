@@ -20,18 +20,20 @@ pub fn init(ticks_per_second: usize) {
 /// Arms this hart's timer and lets it interrupt. Each hart calls it once, after `init`.
 pub fn init_hart() {
     arm();
-    // SAFETY: scounteren only gates U-mode counter reads. Written whole: its reset value is
+    // SAFETY: `scounteren` only gates U-mode counter reads. Written whole: its reset value is
     // unspecified.
     unsafe { asm!("csrwi scounteren, {open}", open = const SCOUNTEREN_OPEN) };
-    // SAFETY: the hart installed stvec before calling this, and trap_handler handles the timer
-    // interrupt.
+    // SAFETY: the hart installed `stvec` before calling this, and `trap_handler` handles the
+    // timer interrupt.
     unsafe { asm!("csrs sie, {}", in(reg) SIE_STIE) };
 }
 
-// Writing stimecmp also clears the pending supervisor timer interrupt.
+// Writing `stimecmp` also clears the pending supervisor timer interrupt.
 pub fn arm() {
     let ticks_per_second = TICKS_PER_SECOND.load(Ordering::Relaxed);
     let now: usize;
+    // SAFETY: `_start` opened `time` and `stimecmp` to S-mode, and the write only moves this
+    // hart's next timer interrupt.
     unsafe {
         asm!("rdtime {}", out(reg) now);
         asm!("csrw stimecmp, {}", in(reg) now + ticks_per_second);

@@ -17,35 +17,31 @@ fn main() {
     println!("cargo::rerun-if-changed=abi");
     println!("cargo::rerun-if-changed=user");
     let programs = build_user_programs();
-    let user = fs::read(programs.join("user")).unwrap();
-    let second = fs::read(programs.join("second")).unwrap();
-    let shell = fs::read(programs.join("shell")).unwrap();
-    let faults = fs::read(programs.join("faults")).unwrap();
-    let fork = fs::read(programs.join("fork")).unwrap();
-    let harts = fs::read(programs.join("harts")).unwrap();
-    let round_trip = fs::read(programs.join("round_trip")).unwrap();
+    let read = |name: &str| fs::read(programs.join(name)).unwrap();
+    let user = read("user");
     let truncated = user
         .get(..TRUNCATED_SIZE)
-        .expect("the segments of user start on its file's second page");
+        .expect("the segments of user start on its file's second page")
+        .to_vec();
     let mut files = vec![
-        ("hello.txt", HELLO),
-        ("user", &user),
-        ("second", &second),
-        ("shell", &shell),
+        ("hello.txt", HELLO.to_vec()),
+        ("user", user),
+        ("second", read("second")),
+        ("shell", read("shell")),
         ("truncated", truncated),
-        ("faults", &faults),
-        ("fork", &fork),
-        ("harts", &harts),
+        ("faults", read("faults")),
+        ("fork", read("fork")),
+        ("harts", read("harts")),
     ];
     // Last, and on the benchmark kernel's disk only: it reads a counter that is closed to U-mode
     // in every other kernel.
     if env::var_os("CARGO_FEATURE_BENCHMARK").is_some() {
-        files.push(("round_trip", &round_trip));
+        files.push(("round_trip", read("round_trip")));
     }
     write_disk_image(&files);
 }
 
-fn write_disk_image(files: &[(&str, &[u8])]) {
+fn write_disk_image(files: &[(&str, Vec<u8>)]) {
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("disk.img");
     fs::write(&path, disk_image(files)).unwrap();
     // Cargo also sets it in the environment of the runner, which is how tools/qemu.sh finds the
@@ -53,7 +49,7 @@ fn write_disk_image(files: &[(&str, &[u8])]) {
     println!("cargo::rustc-env=DISK_IMAGE={}", path.display());
 }
 
-fn disk_image(files: &[(&str, &[u8])]) -> Vec<u8> {
+fn disk_image(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let superblock = Superblock {
         entry_count: files.len().try_into().unwrap(),
     };
@@ -67,7 +63,7 @@ fn disk_image(files: &[(&str, &[u8])]) -> Vec<u8> {
             file_size: content.len() as u64,
         };
         table.extend(entry.encode());
-        data.extend(*content);
+        data.extend(content);
         data.resize(data.len().next_multiple_of(SECTOR_SIZE), 0);
     }
     table.resize(table.len().next_multiple_of(SECTOR_SIZE), 0);

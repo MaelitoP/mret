@@ -33,7 +33,7 @@ pub fn power_off(code: ExitCode) -> ! {
     };
     let base = BASE.load(Ordering::Relaxed);
     if base != 0 {
-        // SAFETY: `init` set BASE to the address the test device is mapped at.
+        // SAFETY: `init` set `BASE` to the address the test device is mapped at.
         unsafe { ptr::with_exposed_provenance_mut::<u32>(base).write_volatile(value) };
     }
     // QEMU only records a shutdown request, so the write returns.

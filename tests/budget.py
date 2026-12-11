@@ -14,16 +14,15 @@ powers off. The count is what the machine ran since its reset.
 LIMITS is raised by hand, in the commit that means the growth.
 """
 
-import os
+import functools
 import pathlib
 import subprocess
 import sys
 
-TIMEOUT_SECONDS = 120
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+import qemu
+
+fail = functools.partial(qemu.fail, "budget")
 TARGET = "riscv64gc-unknown-none-elf"
-# Read by the runner, tools/qemu.sh.
-DISK_VARIABLE = "MRET_DISK"
 IMAGE_SECTIONS = {".text", ".rodata", ".data", ".bss"}
 # Loaded as well, and not counted: its size is a constant of linker.ld.
 STACKS_SECTION = ".stacks"
@@ -42,39 +41,16 @@ def main():
     profile = "release" if "--release" in options else "debug"
     flags = ["--release"] if profile == "release" else []
     limits = LIMITS[profile]
-    environment = dict(os.environ)
-    environment.pop(DISK_VARIABLE, None)
 
-    built = subprocess.run(["cargo", "build", *flags], cwd=ROOT)
+    built = subprocess.run(["cargo", "build", *flags], cwd=qemu.ROOT)
     if built.returncode != 0:
         return fail(f"cargo build: exit code {built.returncode}", "")
     # Before the run, which links its own kernel at the same path.
-    image = image_size(ROOT / "target" / TARGET / profile / "mret")
+    image = image_size(qemu.ROOT / "target" / TARGET / profile / "mret")
 
-    command = ["cargo", "run", "--features", "boot-test,boot-instructions", *flags]
-    # One hart: under -icount the counter holds the instructions of every hart.
-    command += ["--", "-icount", "shift=7", "-m", "256M", "-smp", "1"]
-    try:
-        # `cargo run` replaces itself with the runner, and the runner with QEMU, so the kill at
-        # the timeout kills QEMU.
-        completed = subprocess.run(
-            command,
-            cwd=ROOT,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            timeout=TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired as expired:
-        output = expired.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return fail(f"no power-off after {TIMEOUT_SECONDS} s", output)
-    output = completed.stdout
-    if completed.returncode != 0:
-        return fail(f"exit code {completed.returncode}", output)
+    output, problem = qemu.run_on_one_hart(["--features", "boot-test,boot-instructions", *flags])
+    if problem:
+        return fail(problem, output)
     counts = [line.removeprefix(PREFIX) for line in output.splitlines() if line.startswith(PREFIX)]
     if len(counts) != 1 or not counts[0].isdecimal():
         return fail("the kernel did not print the boot's instructions", output)
@@ -103,7 +79,7 @@ def image_size(kernel):
     """Returns the bytes of IMAGE_SECTIONS in the ELF file `kernel`, as the llvm-size of the
     pinned toolchain's llvm-tools reads them."""
     sysroot = subprocess.run(
-        ["rustc", "--print", "sysroot"], cwd=ROOT, stdout=subprocess.PIPE, text=True
+        ["rustc", "--print", "sysroot"], cwd=qemu.ROOT, stdout=subprocess.PIPE, text=True
     )
     if sysroot.returncode != 0:
         sys.exit(fail(f"rustc --print sysroot: exit code {sysroot.returncode}", ""))
@@ -129,13 +105,6 @@ def image_size(kernel):
     if set(sizes) != IMAGE_SECTIONS:
         sys.exit(fail(f"llvm-size did not list {', '.join(sorted(IMAGE_SECTIONS))}", listing))
     return sum(sizes.values())
-
-
-def fail(reason, output):
-    print(f"budget test: FAILED: {reason}", file=sys.stderr)
-    print("--- console output ---", file=sys.stderr)
-    print(output, file=sys.stderr, end="")
-    return 1
 
 
 if __name__ == "__main__":

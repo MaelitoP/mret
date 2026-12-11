@@ -90,7 +90,8 @@ unsafe fn probe(dtb: usize) -> Result<Platform, device_tree::Error> {
     let test_device = tree.mmio("sifive,test0")?;
     // SAFETY: as for the UART, with `Platform::test_device`.
     unsafe { test_device::init(paging::physical_to_virtual(test_device.start)) };
-    // QEMU virt has eight VirtIO slots, and the ones with no device behind them are in the tree too.
+    // QEMU virt has eight VirtIO slots, and the ones with no device behind them are in the tree
+    // too.
     let block_device = tree.mmio_device("virtio,mmio", |slot| {
         // SAFETY: the tree describes this machine, so the slot's registers are there.
         unsafe { virtio_block::is_block_device(paging::physical_to_virtual(slot.start)) }
@@ -285,7 +286,8 @@ fn demonstrate_pages(pages: &mut page::Allocator) {
     unsafe { pages.free(first) };
     let reused = pages.alloc().expect("free RAM is not empty");
     assert_eq!(reused, first, "freed page was not reused");
-    // SAFETY: `reused` comes from `alloc`, and `free` left the list's link in its first word, through `push`.
+    // SAFETY: `reused` comes from `alloc`, and `free` left the list's link in its first word,
+    // through `push`.
     let first_word = unsafe { reused.cast::<usize>().read() };
     assert_eq!(first_word, 0, "reused page was not zeroed");
     println!("freed {first:p}, next allocation reuses {reused:p}");

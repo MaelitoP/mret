@@ -570,7 +570,7 @@ mod tests {
         let second = tree
             .mmio_device("virtio,mmio", |reg| reg.start == 0x1000_2000)
             .unwrap()
-            .expect("the second slot");
+            .unwrap();
         assert_eq!(second.reg, 0x1000_2000..0x1000_3000);
         assert_eq!(second.interrupt, 2);
         assert!(

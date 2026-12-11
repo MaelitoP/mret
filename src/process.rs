@@ -142,12 +142,6 @@ impl Process {
         self.address_space.satp()
     }
 
-    /// Copies the bytes at user address `source` into `destination`, as
-    /// `AddressSpace::read_user` does.
-    ///
-    /// # Errors
-    ///
-    /// As for `AddressSpace::read_user`.
     pub fn read_user(
         &mut self,
         pages: &mut page::Allocator,
@@ -157,11 +151,6 @@ impl Process {
         self.address_space.read_user(pages, source, destination)
     }
 
-    /// Copies `source` to user address `destination`, as `AddressSpace::write_user` does.
-    ///
-    /// # Errors
-    ///
-    /// As for `AddressSpace::write_user`.
     pub fn write_user(
         &mut self,
         pages: &mut page::Allocator,
@@ -171,12 +160,6 @@ impl Process {
         self.address_space.write_user(pages, destination, source)
     }
 
-    /// Makes a `write_user` of `length` bytes at user address `start` unable to fail, as
-    /// `AddressSpace::prepare_write_user` does.
-    ///
-    /// # Errors
-    ///
-    /// As for `AddressSpace::prepare_write_user`.
     pub fn prepare_write_user(
         &mut self,
         pages: &mut page::Allocator,
@@ -186,11 +169,6 @@ impl Process {
         self.address_space.prepare_write_user(pages, start, length)
     }
 
-    /// Resolves a page fault of this process at `vaddr`, as `AddressSpace::resolve_fault` does.
-    ///
-    /// # Errors
-    ///
-    /// As for `AddressSpace::resolve_fault`.
     pub fn resolve_fault(
         &mut self,
         pages: &mut page::Allocator,

@@ -24,9 +24,7 @@ fn check(passed: bool) {
 }
 
 /// Enters with the address and the length of its text, which sits at the top of its stack page.
-/// Writes the text and yields, twice, then makes system calls that must fail. If each returned
-/// its error, replaces itself with the program `second`; exits with status 1 if one did not, or if
-/// that last `exec` returns.
+/// The system calls it makes after its two rounds must each fail.
 #[unsafe(no_mangle)]
 extern "C" fn _start(text: *const u8, length: usize) -> ! {
     // No hart has this id: the kernel, which keeps its hart's id in tp, panics at the next trap

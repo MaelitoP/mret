@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Boots the kernel in QEMU and checks its console output and exit code.
 
-Usage: tests/boot.py [--harts N] [--no-aclint] [--no-disk | --no-filesystem | --fault NAME] [cargo run options, such as --release]
+Usage: tests/boot.py [--harts N] [--no-aclint] [--no-disk | --no-filesystem | --fault NAME]
+                     [cargo run options, such as --release]
 
 With --harts N, QEMU runs N harts instead of one: each hart but the first must say that it reached
 the kernel, in order, up to the MAX_HARTS the kernel has stacks for, and one of the harts must
@@ -27,19 +28,17 @@ a hart has taken a process over.
 """
 
 import difflib
-import os
-import pathlib
+import functools
 import re
 import subprocess
 import sys
 import tempfile
 import threading
 
-TIMEOUT_SECONDS = 120
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-EXPECTED = ROOT / "tests" / "boot.expected"
-# Read by the runner, tools/qemu.sh.
-DISK_VARIABLE = "MRET_DISK"
+import qemu
+
+fail = functools.partial(qemu.fail, "boot")
+EXPECTED = qemu.ROOT / "tests" / "boot.expected"
 DISK_SIZE = 256 * 512
 NO_PROGRAM_LINE = "no program to run\n"
 NO_DISK_LINES = "no virtio block device\n" + NO_PROGRAM_LINE
@@ -128,10 +127,6 @@ def replace(expected, lines, line):
 
 
 def boot(arguments, harts, machine, disk, expected, expects_takeover, fault):
-    environment = dict(os.environ)
-    environment.pop(DISK_VARIABLE, None)
-    if disk is not None:
-        environment[DISK_VARIABLE] = disk
     features = "boot-test" if fault is None else f"boot-test,fault-{fault}"
     command = ["cargo", "run", "--features", features, *arguments]
     # -icount ties guest time to executed instructions, so the two processes of the boot exit
@@ -141,8 +136,8 @@ def boot(arguments, harts, machine, disk, expected, expects_takeover, fault):
     command += ["--", "-icount", "shift=7", "-m", "256M", "-smp", str(harts), *machine]
     process = subprocess.Popen(
         command,
-        cwd=ROOT,
-        env=environment,
+        cwd=qemu.ROOT,
+        env=qemu.environment(disk),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -156,7 +151,7 @@ def boot(arguments, harts, machine, disk, expected, expects_takeover, fault):
         timed_out.set()
         process.kill()
 
-    watchdog = threading.Timer(TIMEOUT_SECONDS, kill)
+    watchdog = threading.Timer(qemu.TIMEOUT_SECONDS, kill)
     watchdog.start()
     try:
         with process:
@@ -169,7 +164,7 @@ def boot(arguments, harts, machine, disk, expected, expects_takeover, fault):
         if takeovers == 0:
             return fail("no hart took a process over", output)
     if timed_out.is_set():
-        return fail(f"no power-off after {TIMEOUT_SECONDS} s", output)
+        return fail(f"no power-off after {qemu.TIMEOUT_SECONDS} s", output)
 
     # Addresses depend on the size of the kernel image. Those of the upper half of Sv39, where
     # the kernel is, keep their first digits: the expected output says which values they are.
@@ -233,13 +228,6 @@ def read_until(process, output, is_reached):
             break
         output += character
     return output
-
-
-def fail(reason, output):
-    print(f"boot test: FAILED: {reason}", file=sys.stderr)
-    print("--- console output ---", file=sys.stderr)
-    print(output, file=sys.stderr, end="")
-    return 1
 
 
 if __name__ == "__main__":

@@ -266,7 +266,7 @@ mod tests {
 
     fn entry(name: &str, first_sector: u64, file_size: u64) -> Entry {
         Entry {
-            name: Name::new(name.as_bytes()).expect("a name the table holds"),
+            name: Name::new(name.as_bytes()).unwrap(),
             first_sector,
             file_size,
         }
@@ -279,7 +279,7 @@ mod tests {
     }
 
     fn mount(image: &Image) -> Filesystem<&Image> {
-        Filesystem::mount(image, SECTOR_COUNT).expect("a filesystem")
+        Filesystem::mount(image, SECTOR_COUNT).unwrap()
     }
 
     fn size_of_file(image: &Image, name: &[u8]) -> Result<u64, Error<Unreadable>> {

@@ -14,17 +14,9 @@ const GREW: &[u8] = b"touched its stack below the first page\n";
 const LOWEST: &[u8] = b"touched the lowest page of its stack\n";
 
 /// Enters with the top of its stack in `stack_top`: started by `exec`, its text is empty and
-/// sits there. Shows the pages of its stack that the kernel allocates at their first touch, then
-/// the limit of the stack, where the kernel must end it:
-///
-/// - an `exec` whose name is one byte of a stack page not touched yet, which the kernel must
-///   read, as zero, and not find;
-/// - an array of `ARRAY_PAGE_COUNT` pages, below the only page the kernel mapped, written and
-///   read back;
-/// - a store to the lowest page of the stack, then one to the page below it, which is not the
-///   program's.
-///
-/// Exits with status 1 if a result is not the expected one or if the last store returns.
+/// sits there. The kernel must allocate a page of the stack at its first touch, its own
+/// included: the `exec` names one byte of a page not touched yet, which the kernel must read, as
+/// zero, and not find. The kernel must end the program at the store below the stack's lowest page.
 #[unsafe(no_mangle)]
 extern "C" fn _start(stack_top: *mut u8, _: usize) -> ! {
     let untouched = stack_top.addr() - STACK_PAGE_COUNT / 2 * PAGE_SIZE;

@@ -5,13 +5,12 @@ instructions, with the committed baseline.
 Usage: tests/benchmark.py [--update] [--release]
 
 The kernel and its program print one line per measurement, `benchmark NAME SIZE INSTRUCTIONS`, and
-the kernel powers off.
-The counts must be those of tests/benchmark.debug.expected, or of tests/benchmark.release.expected
-with --release, to the instruction: QEMU counts instructions under -icount, so the same kernel
-gives the same counts. A count of OVERCOUNTS may also be that much above its baseline. And an
-operation measured at a SIZE other than 1 must also be measured at
-twice or at half that SIZE, and must not cost more than MAX_GROWTH times as much at the larger,
-whatever the baseline says.
+the kernel powers off. The counts must be those of tests/benchmark.debug.expected, or of
+tests/benchmark.release.expected with --release, to the instruction: QEMU counts instructions under
+-icount, so the same kernel gives the same counts. A count of OVERCOUNTS may also be that much
+above its baseline. And an operation measured at a SIZE other than 1 must also be measured at twice
+or at half that SIZE, and must not cost more than MAX_GROWTH times as much at the larger, whatever
+the baseline says.
 
 With --update, the baseline is rewritten with the counts of this run instead of compared with
 them, unless the growth check fails or the run lacks a measurement of the baseline: to drop one,
@@ -19,15 +18,12 @@ delete its line from the baseline first.
 """
 
 import difflib
-import os
-import pathlib
-import subprocess
+import functools
 import sys
 
-TIMEOUT_SECONDS = 120
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-# Read by the runner, tools/qemu.sh.
-DISK_VARIABLE = "MRET_DISK"
+import qemu
+
+fail = functools.partial(qemu.fail, "benchmark")
 PREFIX = "benchmark "
 # A cost per item that does not depend on the size gives at most 2; the rest is margin.
 MAX_GROWTH = 2.1
@@ -43,35 +39,13 @@ def main():
     if not options <= {"--update", "--release"}:
         return fail("usage: tests/benchmark.py [--update] [--release]", "")
     profile = "release" if "--release" in options else "debug"
-    baseline = ROOT / "tests" / f"benchmark.{profile}.expected"
-    environment = dict(os.environ)
-    environment.pop(DISK_VARIABLE, None)
-    command = ["cargo", "run", "--features", "boot-test,benchmark"]
+    baseline = qemu.ROOT / "tests" / f"benchmark.{profile}.expected"
+    cargo_options = ["--features", "boot-test,benchmark"]
     if profile == "release":
-        command.append("--release")
-    # One hart: under -icount the counter holds the instructions of every hart.
-    command += ["--", "-icount", "shift=7", "-m", "256M", "-smp", "1"]
-    try:
-        # `cargo run` replaces itself with the runner, and the runner with QEMU, so the kill at
-        # the timeout kills QEMU.
-        completed = subprocess.run(
-            command,
-            cwd=ROOT,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            timeout=TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired as expired:
-        output = expired.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return fail(f"no power-off after {TIMEOUT_SECONDS} s", output)
-    output = completed.stdout
-    if completed.returncode != 0:
-        return fail(f"exit code {completed.returncode}", output)
+        cargo_options.append("--release")
+    output, problem = qemu.run_on_one_hart(cargo_options)
+    if problem:
+        return fail(problem, output)
     lines = [line for line in output.splitlines(keepends=True) if line.startswith(PREFIX)]
     if not lines:
         return fail("the kernel measured nothing", output)
@@ -86,7 +60,7 @@ def main():
         ]
         if not problems:
             baseline.write_text("".join(lines))
-            print(f"benchmark test: wrote {baseline.relative_to(ROOT)}")
+            print(f"benchmark test: wrote {baseline.relative_to(qemu.ROOT)}")
     else:
         if not matches(counts, parse(expected)[0]):
             diff = difflib.unified_diff(expected, lines, baseline.name, "measured")
@@ -140,13 +114,6 @@ def growth_problems(counts):
                 f"{doubled / instructions:.2f} times as much, above {MAX_GROWTH}"
             )
     return problems
-
-
-def fail(reason, output):
-    print(f"benchmark test: FAILED: {reason}", file=sys.stderr)
-    print("--- console output ---", file=sys.stderr)
-    print(output, file=sys.stderr, end="")
-    return 1
 
 
 if __name__ == "__main__":

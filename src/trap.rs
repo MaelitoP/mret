@@ -64,7 +64,8 @@ macro_rules! for_each_register {
     };
 }
 
-// stvec ignores the low two bits of the handler address (they select the mode), so the entry must be 4-byte aligned.
+// `stvec` ignores the low two bits of the handler address (they select the mode), so the entry
+// must be 4-byte aligned.
 global_asm!(
     ".text",
     ".balign 4",
@@ -195,12 +196,14 @@ pub fn init() {
 }
 
 pub fn disable_interrupts() {
+    // SAFETY: clearing `sstatus.SIE` only keeps this hart's pending interrupts pending.
     unsafe { asm!("csrc sstatus, {}", in(reg) SSTATUS_SIE) };
 }
 
 macro_rules! csr_read {
     ($csr:literal) => {{
         let value: usize;
+        // SAFETY: the callers name supervisor CSRs, and reading one changes nothing.
         unsafe { asm!(concat!("csrr {}, ", $csr), out(reg) value) };
         value
     }};
@@ -334,7 +337,7 @@ fn external_interrupt() {
 }
 
 fn instruction_len(addr: usize) -> usize {
-    // SAFETY: addr is sepc, the address of an instruction the hart just fetched in S-mode.
+    // SAFETY: `addr` is `sepc`, the address of an instruction the hart just fetched in S-mode.
     let low = unsafe { ptr::with_exposed_provenance::<u16>(addr).read() };
     if low & 0b11 == 0b11 { 4 } else { 2 }
 }

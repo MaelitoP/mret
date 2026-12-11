@@ -14,8 +14,8 @@ use crate::timer;
 use crate::trap;
 use crate::uart::println;
 
-/// How many harts have stacks: `linker.ld` reserves `MAX_HARTS * HART_STACKS_SIZE` bytes for them. A
-/// hart whose id is not below it never leaves `_start`.
+/// How many harts have stacks: `linker.ld` reserves `MAX_HARTS * HART_STACKS_SIZE` bytes for them.
+/// A hart whose id is not below it never leaves `_start`.
 pub const MAX_HARTS: usize = 8;
 const TRAP_STACK_SIZE: usize = 16 << 10;
 const KERNEL_STACK_SIZE: usize = 64 << 10;

@@ -44,7 +44,7 @@ fn reg(offset: usize) -> *mut u32 {
 }
 
 fn read(offset: usize) -> u32 {
-    // SAFETY: `init` set BASE to the address the PLIC's MMIO block is mapped at, and nothing
+    // SAFETY: `init` set `BASE` to the address the PLIC's MMIO block is mapped at, and nothing
     // reaches the PLIC before `init`.
     unsafe { reg(offset).read_volatile() }
 }
@@ -89,7 +89,7 @@ pub unsafe fn init(base: usize) {
 /// `init`.
 pub fn init_hart() {
     write(threshold_register(), 0);
-    // SAFETY: the hart installed stvec before calling this, and trap_handler handles the
+    // SAFETY: the hart installed `stvec` before calling this, and `trap_handler` handles the
     // external interrupt.
     unsafe { asm!("csrs sie, {}", in(reg) SIE_SEIE) };
 }

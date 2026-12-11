@@ -64,8 +64,8 @@ fn reg(offset: usize) -> *mut u8 {
 }
 
 fn read(offset: usize) -> u8 {
-    // SAFETY: `init` set BASE to the NS16550A's MMIO block. Before `init` only `print` and
-    // `print_bytes` can be called, and they stop when BASE is 0.
+    // SAFETY: `init` set `BASE` to the NS16550A's MMIO block. Before `init` only `print` and
+    // `print_bytes` can be called, and they stop when `BASE` is 0.
     unsafe { reg(offset).read_volatile() }
 }
 

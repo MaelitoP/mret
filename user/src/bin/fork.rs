@@ -11,11 +11,8 @@ const PARENT: &[u8] = b"parent still reads 1\n";
 // Not zero, so in `.data`: a `.bss` page not touched before the `fork` would not be shared.
 static VALUE: AtomicUsize = AtomicUsize::new(1);
 
-/// Forks. The child writes 2 to `VALUE`, says so when it reads it back, then stores to its own
-/// code, where the kernel must end it. The parent waits until it is the only process, so that
-/// the child has written, says that it still reads 1, then writes 3 and reads it back: it is the
-/// page's last owner by then. Exits with status 0, or 1 if a value is not the expected one, if
-/// `fork` fails or if the child's last store returns.
+/// The kernel must end the child at the store to its own code. The parent waits until it is the
+/// only process, so that the child has written: it is the page's last owner when it writes 3.
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     match fork() {

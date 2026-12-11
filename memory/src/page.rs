@@ -212,7 +212,7 @@ pub(crate) mod tests {
     fn a_page_goes_back_zeroed_when_its_last_owner_frees_it() {
         let mut pages = allocator();
         let free_before = pages.free_count();
-        let page = pages.alloc().expect("a page");
+        let page = pages.alloc().unwrap();
         // SAFETY: `page` is a whole page that `alloc` just handed out.
         unsafe { page.write_bytes(0xff, PAGE_SIZE) };
         assert!(!pages.is_shared(page));

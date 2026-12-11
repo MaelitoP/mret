@@ -5,11 +5,8 @@ use user::{Fork, exit, fork, print, read, yield_now};
 
 const WAITING: &[u8] = b"two processes until a key is pressed\n";
 
-/// Forks, so that two processes are ready for as long as the user likes: on a machine with
-/// several harts, a second hart takes one of them. The parent says so and exits with status 0
-/// once a byte has arrived on the console. The child waits until it is the only process and
-/// exits with status 0 too. The program exits with status 1 if `fork` fails, and the parent if
-/// `read` does.
+/// Keeps two processes ready until a byte arrives on the console: on a machine with several
+/// harts, a second hart takes one of them.
 #[unsafe(no_mangle)]
 extern "C" fn _start() -> ! {
     match fork() {
